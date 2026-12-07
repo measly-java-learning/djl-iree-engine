@@ -64,6 +64,20 @@ jclass CacheGlobalClass(JNIEnv* env, const char* name) {
   return global;
 }
 
+void ClearGlobalRefs(JNIEnv* env) {
+  auto release_class = [env](jclass& ref) {
+    if (ref != nullptr) {
+      env->DeleteGlobalRef(ref);
+      ref = nullptr;
+    }
+  };
+  release_class(g_byte_buffer_class);
+  release_class(g_tensor_class);
+  release_class(g_runtime_exception);
+  g_tensor_ctor = nullptr;
+  g_allocate_direct = nullptr;
+}
+
 IreeRuntime* AsRuntime(jlong handle) {
   return reinterpret_cast<IreeRuntime*>(static_cast<intptr_t>(handle));
 }
@@ -111,6 +125,57 @@ std::vector<std::string> ToStringVector(JNIEnv* env, jobjectArray array) {
   return out;
 }
 
+// Validates and marshals the arguments shared by load() and loadFile():
+// entryPoint, device, and parallel paramScopes/paramPaths arrays. Returns false
+// after raising a Java exception on any precondition violation or OOM.
+bool ReadLoadCommonArgs(JNIEnv* env, jstring entryPoint, jstring device,
+                        jobjectArray paramScopes, jobjectArray paramPaths,
+                        std::string* out_entry, std::string* out_driver,
+                        std::vector<ParameterScope>* out_params) {
+  if (entryPoint == nullptr) {
+    ThrowJava(env, "entryPoint was null");
+    return false;
+  }
+  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
+  if (entry == nullptr) {
+    ThrowJava(env, "entryPoint was null");
+    return false;
+  }
+  out_entry->assign(entry);
+  env->ReleaseStringUTFChars(entryPoint, entry);
+
+  if (device == nullptr) {
+    ThrowJava(env, "device was null");
+    return false;
+  }
+  const char* drv = env->GetStringUTFChars(device, nullptr);
+  if (drv == nullptr) {
+    ThrowJava(env, "device was null");
+    return false;
+  }
+  out_driver->assign(drv);
+  env->ReleaseStringUTFChars(device, drv);
+
+  if (paramScopes == nullptr || paramPaths == nullptr) {
+    ThrowJava(env, "paramScopes and paramPaths must not be null");
+    return false;
+  }
+  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
+    ThrowJava(env, "paramScopes and paramPaths must have the same length");
+    return false;
+  }
+  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
+  if (env->ExceptionCheck()) return false;
+  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
+  if (env->ExceptionCheck()) return false;
+
+  out_params->reserve(scope_strings.size());
+  for (size_t i = 0; i < scope_strings.size(); ++i) {
+    out_params->push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  }
+  return true;
+}
+
 }  // namespace
 
 // Called once when System.loadLibrary loads this library, before any
@@ -143,20 +208,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   return JNI_VERSION_1_8;
 
 fail:
-  if (g_byte_buffer_class != nullptr) {
-    env->DeleteGlobalRef(g_byte_buffer_class);
-    g_byte_buffer_class = nullptr;
-  }
-  if (g_tensor_class != nullptr) {
-    env->DeleteGlobalRef(g_tensor_class);
-    g_tensor_class = nullptr;
-  }
-  if (g_runtime_exception != nullptr) {
-    env->DeleteGlobalRef(g_runtime_exception);
-    g_runtime_exception = nullptr;
-  }
-  g_tensor_ctor = nullptr;
-  g_allocate_direct = nullptr;
+  ClearGlobalRefs(env);
   return JNI_ERR;
 }
 
@@ -167,20 +219,7 @@ fail:
 extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
   JNIEnv* env = nullptr;
   if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) return;
-  if (g_byte_buffer_class != nullptr) {
-    env->DeleteGlobalRef(g_byte_buffer_class);
-    g_byte_buffer_class = nullptr;
-  }
-  if (g_tensor_class != nullptr) {
-    env->DeleteGlobalRef(g_tensor_class);
-    g_tensor_class = nullptr;
-  }
-  if (g_runtime_exception != nullptr) {
-    env->DeleteGlobalRef(g_runtime_exception);
-    g_runtime_exception = nullptr;
-  }
-  g_tensor_ctor = nullptr;
-  g_allocate_direct = nullptr;
+  ClearGlobalRefs(env);
 }
 
 // Preconditions (see IreeNative.load's javadoc): vmfb, entryPoint, and device
@@ -228,47 +267,12 @@ Java_org_measly_iree_jni_IreeNative_load(JNIEnv* env, jclass,
   env->GetByteArrayRegion(vmfb, 0, length,
                           reinterpret_cast<jbyte*>(bytes.data()));
 
-  if (entryPoint == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
-  if (entry == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  std::string entry_copy(entry);
-  env->ReleaseStringUTFChars(entryPoint, entry);
-
-  if (device == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  const char* drv = env->GetStringUTFChars(device, nullptr);
-  if (drv == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  std::string driver_copy(drv);
-  env->ReleaseStringUTFChars(device, drv);
-
-  if (paramScopes == nullptr || paramPaths == nullptr) {
-    ThrowJava(env, "paramScopes and paramPaths must not be null");
-    return 0;
-  }
-  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
-    ThrowJava(env, "paramScopes and paramPaths must have the same length");
-    return 0;
-  }
-  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
-  if (env->ExceptionCheck()) return 0;
-  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
-  if (env->ExceptionCheck()) return 0;
-
+  std::string entry_copy;
+  std::string driver_copy;
   std::vector<ParameterScope> parameters;
-  parameters.reserve(scope_strings.size());
-  for (size_t i = 0; i < scope_strings.size(); ++i) {
-    parameters.push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  if (!ReadLoadCommonArgs(env, entryPoint, device, paramScopes, paramPaths,
+                          &entry_copy, &driver_copy, &parameters)) {
+    return 0;
   }
 
   try {
@@ -310,47 +314,12 @@ Java_org_measly_iree_jni_IreeNative_loadFile(JNIEnv* env, jclass,
   std::string path_copy(path_chars);
   env->ReleaseStringUTFChars(vmfbPath, path_chars);
 
-  if (entryPoint == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
-  if (entry == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  std::string entry_copy(entry);
-  env->ReleaseStringUTFChars(entryPoint, entry);
-
-  if (device == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  const char* drv = env->GetStringUTFChars(device, nullptr);
-  if (drv == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  std::string driver_copy(drv);
-  env->ReleaseStringUTFChars(device, drv);
-
-  if (paramScopes == nullptr || paramPaths == nullptr) {
-    ThrowJava(env, "paramScopes and paramPaths must not be null");
-    return 0;
-  }
-  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
-    ThrowJava(env, "paramScopes and paramPaths must have the same length");
-    return 0;
-  }
-  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
-  if (env->ExceptionCheck()) return 0;
-  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
-  if (env->ExceptionCheck()) return 0;
-
+  std::string entry_copy;
+  std::string driver_copy;
   std::vector<ParameterScope> parameters;
-  parameters.reserve(scope_strings.size());
-  for (size_t i = 0; i < scope_strings.size(); ++i) {
-    parameters.push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  if (!ReadLoadCommonArgs(env, entryPoint, device, paramScopes, paramPaths,
+                          &entry_copy, &driver_copy, &parameters)) {
+    return 0;
   }
 
   try {

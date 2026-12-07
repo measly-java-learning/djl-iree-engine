@@ -6,9 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import ai.djl.Model;
 import ai.djl.ndarray.NDArray;
+import ai.djl.ndarray.NDArrayAdapter;
 import ai.djl.ndarray.NDList;
 import ai.djl.ndarray.NDManager;
+import ai.djl.ndarray.types.DataType;
 import ai.djl.ndarray.types.Shape;
+import ai.djl.ndarray.types.SparseFormat;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Map;
@@ -139,6 +144,59 @@ class AddModelIT {
                                             "module.add",
                                             "vmfbLoadMode",
                                             "invalid")));
+        }
+    }
+
+    @Test
+    void forwardHandlesNonIreeDirectAndRejectsNonDirectInputs() throws Exception {
+        Path modelDir = Paths.get("src/test/resources/models");
+        try (Model model = Model.newInstance("add", "IREE")) {
+            model.load(modelDir, "add", Map.of("entryPoint", "module.add"));
+            try (NDManager manager = model.getNDManager().newSubManager()) {
+                ByteBuffer directLhs =
+                        ByteBuffer.allocateDirect(4 * Float.BYTES).order(ByteOrder.nativeOrder());
+                directLhs.asFloatBuffer().put(new float[] {1f, 2f, 3f, 4f});
+                NDArray foreignDirect = new ForeignBufferNDArray(manager, directLhs, new Shape(4));
+                NDArray rhs = manager.create(new float[] {10f, 20f, 30f, 40f}, new Shape(4));
+
+                NDList outputs =
+                        model.getBlock().forward(null, new NDList(foreignDirect, rhs), false);
+                assertArrayEquals(
+                        new float[] {11f, 22f, 33f, 44f}, outputs.get(0).toFloatArray(), 1e-6f);
+
+                NDArray foreignHeap =
+                        new ForeignBufferNDArray(manager, ByteBuffer.allocate(16), new Shape(4));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                model.getBlock()
+                                        .forward(null, new NDList(foreignHeap, rhs), false));
+            }
+        }
+    }
+
+    private static final class ForeignBufferNDArray extends NDArrayAdapter {
+        private final ByteBuffer buffer;
+
+        ForeignBufferNDArray(NDManager manager, ByteBuffer buffer, Shape shape) {
+            super(manager, manager, shape, DataType.FLOAT32, NDManager.nextUid());
+            this.buffer = buffer;
+        }
+
+        @Override
+        public void intern(NDArray replaced) {}
+
+        @Override
+        public void detach() {}
+
+        @Override
+        public ByteBuffer toByteBuffer(boolean tryDirect) {
+            return buffer.duplicate();
+        }
+
+        @Override
+        public SparseFormat getSparseFormat() {
+            return SparseFormat.DENSE;
         }
     }
 }

@@ -339,9 +339,13 @@ std::unique_ptr<IreeRuntime> IreeRuntime::LoadFromFile(
         path_view, iree_allocator_system(), &raw_contents));
   }
   state->vmfbFileContents.reset(raw_contents);
-  return InitializeRuntimeState(
-      std::move(state), state->vmfbFileContents->const_buffer, driver,
-      parameters);
+  // Capture the span BEFORE moving |state|: C++ argument evaluation order is
+  // unspecified, so std::move(state) can null |state| before evaluating
+  // state->vmfbFileContents (caught by UBSan on aarch64).
+  const iree_const_byte_span_t vmfb_span =
+      state->vmfbFileContents->const_buffer;
+  return InitializeRuntimeState(std::move(state), vmfb_span, driver,
+                                parameters);
 }
 
 std::span<const IreeRuntime::ImportOutcome> IreeRuntime::lastImportOutcomes() const {

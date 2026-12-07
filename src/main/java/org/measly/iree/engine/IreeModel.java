@@ -4,8 +4,6 @@ import ai.djl.BaseModel;
 import ai.djl.ndarray.NDManager;
 import ai.djl.ndarray.types.DataType;
 import java.io.IOException;
-import java.nio.file.FileSystems;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -64,20 +62,14 @@ public class IreeModel extends BaseModel {
         }
 
         final long loadStart = System.nanoTime();
-        long handle;
-        if (resolved.vmfb().getFileSystem().equals(FileSystems.getDefault())) {
-            handle =
-                    IreeNative.loadFile(
-                            resolved.vmfb().toString(),
-                            entryPoint,
-                            opts.device(),
-                            scopes,
-                            paths,
-                            opts.useMmap());
-        } else {
-            byte[] bytes = Files.readAllBytes(resolved.vmfb());
-            handle = IreeNative.load(bytes, entryPoint, opts.device(), scopes, paths);
-        }
+        long handle =
+                IreeNative.loadFile(
+                        resolved.vmfb().toString(),
+                        entryPoint,
+                        opts.device(),
+                        scopes,
+                        paths,
+                        opts.useMmap());
         final long loadNanos = System.nanoTime() - loadStart;
 
         IreeSymbolBlock symbolBlock = new IreeSymbolBlock((IreeNDManager) manager, handle);

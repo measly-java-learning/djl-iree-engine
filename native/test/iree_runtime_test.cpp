@@ -972,3 +972,70 @@ TEST_CASE("LoadFromFile rejects a nonexistent path", "[runtime][load][errors]") 
                                 mode),
       std::runtime_error);
 }
+
+TEST_CASE("cached staging recreates view when shape changes without buffer regrowth",
+          "[runtime][import][borrowed]") {
+  auto bytes = ReadFile(kAddVmfb);
+  auto runtime = IreeRuntime::Load(bytes, kEntryPoint, "local-sync", {},
+                                   IreeRuntime::StagingMode::kCachedMapWrite);
+
+  auto* block = static_cast<std::byte*>(measly::iree::AlignedAlloc(256));
+  auto* lhs = reinterpret_cast<float*>(block + 4);
+  auto* rhs = reinterpret_cast<float*>(block + 128 + 4);
+  const float lhs_vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float rhs_vals[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  std::memcpy(lhs, lhs_vals, sizeof(lhs_vals));
+  std::memcpy(rhs, rhs_vals, sizeof(rhs_vals));
+
+  // Populate cached view for {4} f32 (16 bytes).
+  const int64_t shape_1d[1] = {4};
+  const measly::iree::InputView ok_inputs[2] = {
+      {lhs, 4 * sizeof(float), shape_1d, kF32},
+      {rhs, 4 * sizeof(float), shape_1d, kF32},
+  };
+  float dst[4] = {};
+  runtime->InvokeBorrowed(
+      ok_inputs, [&](std::span<const measly::iree::OutputView>) {
+        runtime->ReadOutput(0, dst);
+      });
+  REQUIRE(dst[0] == 11.0f);
+
+  // Same byte size (16 bytes, no staging buffer regrowth), different shape {2, 2}:
+  // forces cachedStagingView recreation before IREE rejects the rank mismatch.
+  const int64_t shape_2d[2] = {2, 2};
+  const measly::iree::InputView reshaped_inputs[2] = {
+      {lhs, 4 * sizeof(float), shape_2d, kF32},
+      {rhs, 4 * sizeof(float), shape_2d, kF32},
+  };
+  REQUIRE_THROWS_AS(
+      runtime->InvokeBorrowed(
+          reshaped_inputs, [&](std::span<const measly::iree::OutputView>) {}),
+      std::runtime_error);
+
+  // Recreate back to {4} f32 and confirm golden result + InvokeViews stale-batch guard.
+  const std::vector<measly::iree::InputDesc> desc_inputs = {
+      {lhs, 4 * sizeof(float), {4}, kF32},
+      {rhs, 4 * sizeof(float), {4}, kF32},
+  };
+  auto layouts = runtime->InvokeViews(desc_inputs);
+  REQUIRE(layouts.size() == 1);
+  // Deliberately skip ReleaseOutputs(): InvokeBorrowed must clear pending views.
+  std::memset(dst, 0, sizeof(dst));
+  runtime->InvokeBorrowed(
+      ok_inputs, [&](std::span<const measly::iree::OutputView>) {
+        runtime->ReadOutput(0, dst);
+      });
+  REQUIRE(dst[3] == 44.0f);
+
+  measly::iree::AlignedFree(block);
+}
+
+TEST_CASE("Invoke handles more than 64 inputs via heap InputView fallback",
+          "[runtime][errors]") {
+  auto bytes = ReadFile(kAddVmfb);
+  auto runtime = IreeRuntime::Load(bytes, kEntryPoint);
+
+  const float val[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<measly::iree::InputDesc> many(65, {val, sizeof(val), {4}, kF32});
+  REQUIRE_THROWS_AS(runtime->Invoke(many), std::runtime_error);
+}
