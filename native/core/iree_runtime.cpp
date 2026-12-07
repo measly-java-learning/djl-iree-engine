@@ -722,6 +722,15 @@ decltype(auto) WithInputViews(std::span<const InputDesc> descs, Fn&& fn) {
   return fn(std::span<const InputView>(views, descs.size()));
 }
 
+iree_hal_buffer_view_t* RequireBufferView(iree_hal_buffer_view_t* view,
+                                          iree_host_size_t index) {
+  if (view == nullptr) {
+    throw std::runtime_error("output " + std::to_string(index) +
+                             " is not a HAL buffer view");
+  }
+  return view;
+}
+
 }  // namespace
 
 std::vector<OutputBuffer> IreeRuntime::Invoke(std::span<const InputDesc> inputs) {
@@ -741,12 +750,8 @@ std::vector<OutputBuffer> IreeRuntime::Invoke(std::span<const InputDesc> inputs)
     std::vector<OutputBuffer> outputs;
     outputs.reserve(output_count);
     for (iree_host_size_t i = 0; i < output_count; ++i) {
-      iree_hal_buffer_view_t* view =
-          iree_vm_list_get_buffer_view_assign(outputs_list, i);
-      if (view == nullptr) {
-        throw std::runtime_error("output " + std::to_string(i) +
-                                 " is not a HAL buffer view");
-      }
+      iree_hal_buffer_view_t* view = RequireBufferView(
+          iree_vm_list_get_buffer_view_assign(outputs_list, i), i);
       OutputBuffer out;
       out.elementType =
           static_cast<int32_t>(iree_hal_buffer_view_element_type(view));
@@ -782,13 +787,8 @@ std::vector<OutputLayout> IreeRuntime::InvokeViews(std::span<const InputDesc> in
     std::vector<OutputLayout> layouts;
     layouts.reserve(output_count);
     for (iree_host_size_t i = 0; i < output_count; ++i) {
-      iree_hal_buffer_view_t* retained =
-          iree_vm_list_get_buffer_view_retain(outputs_list, i);
-      if (retained == nullptr) {
-        state_->pendingOutputs.clear();
-        throw std::runtime_error("output " + std::to_string(i) +
-                                 " is not a HAL buffer view");
-      }
+      iree_hal_buffer_view_t* retained = RequireBufferView(
+          iree_vm_list_get_buffer_view_retain(outputs_list, i), i);
       state_->pendingOutputs.emplace_back(retained);
 
       OutputLayout layout;
@@ -820,12 +820,8 @@ void IreeRuntime::InvokeBorrowed(std::span<const InputView> inputs,
   state_->outputViewsScratch.reserve(output_count);
 
   for (iree_host_size_t i = 0; i < output_count; ++i) {
-    iree_hal_buffer_view_t* view =
-        iree_vm_list_get_buffer_view_assign(outputs_list, i);
-    if (view == nullptr) {
-      throw std::runtime_error("output " + std::to_string(i) +
-                               " is not a HAL buffer view");
-    }
+    iree_hal_buffer_view_t* view = RequireBufferView(
+        iree_vm_list_get_buffer_view_assign(outputs_list, i), i);
     state_->borrowedOutputPtrs.push_back(view);
     const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(view);
     const iree_hal_dim_t* dims = iree_hal_buffer_view_shape_dims(view);

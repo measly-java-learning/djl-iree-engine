@@ -70,6 +70,8 @@ jobs:
         # Download the iree-runtime-dist metadata zip (tag+repo derived from
         # native/cmake/IreeRuntimePin.cmake; gh auto-auths via GITHUB_TOKEN).
         - name: Fetch iree-runtime-dist metadata
+          env:
+            GH_TOKEN: ${{ github.token }}
           run: bash tools/fetch-iree-metadata.sh
 
         # https://github.com/gradle/actions

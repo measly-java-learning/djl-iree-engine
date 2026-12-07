@@ -65,17 +65,11 @@ jclass CacheGlobalClass(JNIEnv* env, const char* name) {
 }
 
 void ClearGlobalRefs(JNIEnv* env) {
-  auto release_class = [env](jclass& ref) {
-    if (ref != nullptr) {
-      env->DeleteGlobalRef(ref);
-      ref = nullptr;
-    }
-  };
-  release_class(g_byte_buffer_class);
-  release_class(g_tensor_class);
-  release_class(g_runtime_exception);
-  g_tensor_ctor = nullptr;
-  g_allocate_direct = nullptr;
+  if (g_byte_buffer_class != nullptr) env->DeleteGlobalRef(g_byte_buffer_class);
+  if (g_tensor_class != nullptr) env->DeleteGlobalRef(g_tensor_class);
+  if (g_runtime_exception != nullptr) env->DeleteGlobalRef(g_runtime_exception);
+  g_byte_buffer_class = g_tensor_class = g_runtime_exception = nullptr;
+  g_tensor_ctor = g_allocate_direct = nullptr;
 }
 
 IreeRuntime* AsRuntime(jlong handle) {
@@ -125,6 +119,19 @@ std::vector<std::string> ToStringVector(JNIEnv* env, jobjectArray array) {
   return out;
 }
 
+bool CopyJString(JNIEnv* env, jstring str, const char* null_msg,
+                 std::string* out) {
+  if (str == nullptr) {
+    ThrowJava(env, null_msg);
+    return false;
+  }
+  const char* utf = env->GetStringUTFChars(str, nullptr);
+  if (utf == nullptr) return false;  // OOM pending
+  out->assign(utf);
+  env->ReleaseStringUTFChars(str, utf);
+  return true;
+}
+
 // Validates and marshals the arguments shared by load() and loadFile():
 // entryPoint, device, and parallel paramScopes/paramPaths arrays. Returns false
 // after raising a Java exception on any precondition violation or OOM.
@@ -132,30 +139,12 @@ bool ReadLoadCommonArgs(JNIEnv* env, jstring entryPoint, jstring device,
                         jobjectArray paramScopes, jobjectArray paramPaths,
                         std::string* out_entry, std::string* out_driver,
                         std::vector<ParameterScope>* out_params) {
-  if (entryPoint == nullptr) {
-    ThrowJava(env, "entryPoint was null");
+  if (!CopyJString(env, entryPoint, "entryPoint was null", out_entry)) {
     return false;
   }
-  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
-  if (entry == nullptr) {
-    ThrowJava(env, "entryPoint was null");
+  if (!CopyJString(env, device, "device was null", out_driver)) {
     return false;
   }
-  out_entry->assign(entry);
-  env->ReleaseStringUTFChars(entryPoint, entry);
-
-  if (device == nullptr) {
-    ThrowJava(env, "device was null");
-    return false;
-  }
-  const char* drv = env->GetStringUTFChars(device, nullptr);
-  if (drv == nullptr) {
-    ThrowJava(env, "device was null");
-    return false;
-  }
-  out_driver->assign(drv);
-  env->ReleaseStringUTFChars(device, drv);
-
   if (paramScopes == nullptr || paramPaths == nullptr) {
     ThrowJava(env, "paramScopes and paramPaths must not be null");
     return false;
@@ -302,17 +291,10 @@ Java_org_measly_iree_jni_IreeNative_loadFile(JNIEnv* env, jclass,
                                              jobjectArray paramScopes,
                                              jobjectArray paramPaths,
                                              jboolean mmap) {
-  if (vmfbPath == nullptr) {
-    ThrowJava(env, "vmfbPath was null");
+  std::string path_copy;
+  if (!CopyJString(env, vmfbPath, "vmfbPath was null", &path_copy)) {
     return 0;
   }
-  const char* path_chars = env->GetStringUTFChars(vmfbPath, nullptr);
-  if (path_chars == nullptr) {
-    ThrowJava(env, "vmfbPath was null");
-    return 0;
-  }
-  std::string path_copy(path_chars);
-  env->ReleaseStringUTFChars(vmfbPath, path_chars);
 
   std::string entry_copy;
   std::string driver_copy;
@@ -539,18 +521,12 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
         shape_ranks[i]);
   }
 
-  // Use JNI_OnLoad-cached classes and method IDs (zero per-call FindClass /
-  // GetMethodID lookups). Both global refs are guaranteed non-null whenever
-  // JNI_OnLoad succeeded.
+  // JNI_OnLoad populates all four cached handles before any native method in
+  // IreeNative can run (returning JNI_ERR on failure aborts library loading).
   jclass tensor_class = g_tensor_class;
   jmethodID ctor = g_tensor_ctor;
   jclass bb = g_byte_buffer_class;
   jmethodID allocate = g_allocate_direct;
-  if (tensor_class == nullptr || ctor == nullptr || bb == nullptr ||
-      allocate == nullptr) {
-    ThrowJava(env, "IREE JNI class cache uninitialized");
-    return nullptr;
-  }
 
   // InvokeBorrowed keeps the output buffer views alive strictly across the
   // synchronous callback and releases every input/output view automatically on
@@ -561,35 +537,26 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     runtime->InvokeBorrowed(
         std::span<const InputView>(inputs, n_inputs),
         [&](std::span<const OutputView> outputs) {
-          result = env->NewObjectArray(static_cast<jsize>(outputs.size()),
-                                       tensor_class, nullptr);
-          if (result == nullptr) {
-            return;  // OOM pending; propagates on return.
-          }
+          jobjectArray local_result = env->NewObjectArray(
+              static_cast<jsize>(outputs.size()), tensor_class, nullptr);
+          if (local_result == nullptr) return;
 
           for (size_t i = 0; i < outputs.size(); ++i) {
             const auto& out = outputs[i];
-            // allocateDirect takes an int: an output at or above 2 GiB would
-            // be silently truncated (jint) and then map_read into a short
-            // buffer — a heap write overflow. Reject it instead.
+            // allocateDirect takes an int: reject outputs >= 2 GiB before cast.
             if (measly::iree::exceedsJniArrayLimit(out.nbytes)) {
               ThrowJava(env, "IREE output exceeds the 2GB JNI direct-buffer limit");
-              result = nullptr;
               return;
             }
             // Direct buffer the JVM owns; the facade map_reads straight into
             // it, so this is the output path's ONLY copy.
             jobject owned = env->CallStaticObjectMethod(
                 bb, allocate, static_cast<jint>(out.nbytes));
-            if (owned == nullptr || env->ExceptionCheck()) {
-              result = nullptr;
-              return;
-            }
+            if (owned == nullptr || env->ExceptionCheck()) return;
             void* dst = env->GetDirectBufferAddress(owned);
             if (dst == nullptr) {
               env->DeleteLocalRef(owned);
               ThrowJava(env, "output direct buffer has no address");
-              result = nullptr;
               return;
             }
             runtime->ReadOutput(i, dst);
@@ -597,14 +564,12 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
             if (measly::iree::exceedsJniArrayLimit(out.shape.size())) {
               env->DeleteLocalRef(owned);
               ThrowJava(env, "IREE output shape exceeds the JNI array length limit");
-              result = nullptr;
               return;
             }
             jlongArray shape =
                 env->NewLongArray(static_cast<jsize>(out.shape.size()));
             if (shape == nullptr) {
               env->DeleteLocalRef(owned);
-              result = nullptr;
               return;
             }
             if (!out.shape.empty()) {
@@ -617,13 +582,11 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
                                             static_cast<jint>(out.elementType));
             env->DeleteLocalRef(shape);
             env->DeleteLocalRef(owned);
-            if (tensor == nullptr) {
-              result = nullptr;
-              return;
-            }
-            env->SetObjectArrayElement(result, static_cast<jsize>(i), tensor);
+            if (tensor == nullptr) return;
+            env->SetObjectArrayElement(local_result, static_cast<jsize>(i), tensor);
             env->DeleteLocalRef(tensor);
           }
+          result = local_result;
         });
     return result;
   } catch (const std::exception& e) {

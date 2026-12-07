@@ -66,9 +66,17 @@ class IreeNDManagerTest {
             IreeNDArray posArr = manager.wrap(positioned, new Shape(3), DataType.FLOAT32);
             assertNull(posArr.rawDirectBuffer());
 
+            ByteBuffer limited = ByteBuffer.allocateDirect(16);
+            limited.limit(8);
+            IreeNDArray limArr = manager.wrap(limited, new Shape(2), DataType.FLOAT32);
+            assertNull(limArr.rawDirectBuffer());
+
             IreeNDArray heapArr =
                     new IreeNDArray(manager, ByteBuffer.allocate(16), new Shape(4), DataType.FLOAT32);
             assertNull(heapArr.rawDirectBuffer());
+
+            IreeNDArray nullArr = new IreeNDArray(manager, null, new Shape(4), DataType.FLOAT32);
+            assertNull(nullArr.rawDirectBuffer());
         }
     }
 
