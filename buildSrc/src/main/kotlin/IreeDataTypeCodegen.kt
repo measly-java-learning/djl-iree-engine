@@ -234,8 +234,6 @@ abstract class IreeDataTypeCodegen : DefaultTask() {
         sb.appendLine("package org.measly.iree.engine;")
         sb.appendLine()
         sb.appendLine("import ai.djl.ndarray.types.DataType;")
-        sb.appendLine("import java.util.HashMap;")
-        sb.appendLine("import java.util.Map;")
         sb.appendLine()
         sb.appendLine("/**")
         sb.appendLine(" * Maps between DJL data types and iree_hal_element_type_t values.")
@@ -264,29 +262,6 @@ abstract class IreeDataTypeCodegen : DefaultTask() {
         }
         sb.appendLine()
 
-        // -- Static lookup maps --
-        sb.appendLine("    private static final Map<DataType, Integer> DJL_TO_IREE = new HashMap<>();")
-        sb.appendLine("    private static final Map<Integer, DataType> IREE_TO_DJL = new HashMap<>();")
-        sb.appendLine()
-        sb.appendLine("    static {")
-
-        // DJL → IREE (primary mappings only)
-        for (m in sortedMappings) {
-            if (m.primary) {
-                sb.appendLine("        DJL_TO_IREE.put(DataType.${m.djl}, ${m.iree});")
-            }
-        }
-
-        sb.appendLine()
-
-        // IREE → DJL (all mappings)
-        for (m in sortedMappings) {
-            sb.appendLine("        IREE_TO_DJL.put(${m.iree}, DataType.${m.djl});")
-        }
-
-        sb.appendLine("    }")
-        sb.appendLine()
-
         // -- Constructor --
         sb.appendLine("    private IreeDataTypes() {}")
         sb.appendLine()
@@ -300,12 +275,19 @@ abstract class IreeDataTypeCodegen : DefaultTask() {
         sb.appendLine("     * @throws UnsupportedOperationException if the type is not mapped")
         sb.appendLine("     */")
         sb.appendLine("    public static int toIree(DataType type) {")
-        sb.appendLine("        Integer value = DJL_TO_IREE.get(type);")
-        sb.appendLine("        if (value == null) {")
+        sb.appendLine("        if (type == null) {")
         sb.appendLine("            throw new UnsupportedOperationException(")
-        sb.appendLine("                    \"Unsupported data type for the IREE skeleton: \" + type);")
+        sb.appendLine("                    \"Unsupported data type for the IREE skeleton: null\");")
         sb.appendLine("        }")
-        sb.appendLine("        return value;")
+        sb.appendLine("        return switch (type) {")
+        for (m in sortedMappings) {
+            if (m.primary) {
+                sb.appendLine("            case ${m.djl} -> ${m.iree};")
+            }
+        }
+        sb.appendLine("            default -> throw new UnsupportedOperationException(")
+        sb.appendLine("                    \"Unsupported data type for the IREE skeleton: \" + type);")
+        sb.appendLine("        };")
         sb.appendLine("    }")
         sb.appendLine()
 
@@ -318,13 +300,14 @@ abstract class IreeDataTypeCodegen : DefaultTask() {
         sb.appendLine("     * @throws UnsupportedOperationException if the element type is not mapped")
         sb.appendLine("     */")
         sb.appendLine("    public static DataType fromIree(int elementType) {")
-        sb.appendLine("        DataType type = IREE_TO_DJL.get(elementType);")
-        sb.appendLine("        if (type == null) {")
-        sb.appendLine("            throw new UnsupportedOperationException(")
+        sb.appendLine("        return switch (elementType) {")
+        for (m in sortedMappings) {
+            sb.appendLine("            case ${m.iree} -> DataType.${m.djl};")
+        }
+        sb.appendLine("            default -> throw new UnsupportedOperationException(")
         sb.appendLine("                    \"Unsupported IREE element type: 0x\"")
         sb.appendLine("                            + Integer.toHexString(elementType));")
-        sb.appendLine("        }")
-        sb.appendLine("        return type;")
+        sb.appendLine("        };")
         sb.appendLine("    }")
         sb.appendLine("}")
 

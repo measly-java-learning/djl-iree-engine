@@ -75,11 +75,15 @@ public class IreeSymbolBlock extends AbstractSymbolBlock implements AutoCloseabl
 
         for (int i = 0; i < count; i++) {
             NDArray input = inputs.get(i);
-            ByteBuffer buffer = input.toByteBuffer(true);
-            if (!buffer.isDirect()) {
-                throw new IllegalArgumentException(
-                        "IREE inputs must be backed by direct buffers; input "
-                                + i + " was not");
+            ByteBuffer buffer =
+                    (input instanceof IreeNDArray ireeArray) ? ireeArray.rawDirectBuffer() : null;
+            if (buffer == null) {
+                buffer = input.toByteBuffer(true);
+                if (!buffer.isDirect()) {
+                    throw new IllegalArgumentException(
+                            "IREE inputs must be backed by direct buffers; input "
+                                    + i + " was not");
+                }
             }
             buffers[i] = buffer;
             shapes[i] = input.getShape().getShape();

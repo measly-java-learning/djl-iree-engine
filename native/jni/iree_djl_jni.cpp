@@ -16,6 +16,7 @@
 // (UnsatisfiedLinkError), not at compile time.
 #include <jni.h>
 
+#include <array>
 #include <memory>
 #include <new>
 #include <span>
@@ -41,7 +42,25 @@ static_assert(sizeof(jlong) == sizeof(int64_t), "jlong/int64_t size mismatch");
 
 namespace {
 
+// Stack small-buffer threshold for per-call JNI marshalling: covers almost all
+// real models without heap allocation, with automatic std::vector fallback.
+constexpr size_t kStackInputs = 64;
+
 jclass g_runtime_exception = nullptr;
+jclass g_tensor_class = nullptr;
+jmethodID g_tensor_ctor = nullptr;
+jclass g_byte_buffer_class = nullptr;
+jmethodID g_allocate_direct = nullptr;
+
+// Helper to cache a global jclass reference in JNI_OnLoad. Returns nullptr on
+// failure (leaving any pending JVM exception intact).
+jclass CacheGlobalClass(JNIEnv* env, const char* name) {
+  jclass local = env->FindClass(name);
+  if (local == nullptr) return nullptr;
+  jclass global = static_cast<jclass>(env->NewGlobalRef(local));
+  env->DeleteLocalRef(local);
+  return global;
+}
 
 IreeRuntime* AsRuntime(jlong handle) {
   return reinterpret_cast<IreeRuntime*>(static_cast<intptr_t>(handle));
@@ -93,35 +112,73 @@ std::vector<std::string> ToStringVector(JNIEnv* env, jobjectArray array) {
 }  // namespace
 
 // Called once when System.loadLibrary loads this library, before any
-// IreeNative method can run. Caches the RuntimeException class as a global
-// reference so ThrowJava() need not FindClass on every failure: FindClass
-// resolves relative to the caller's classloader, which is not reliably
-// reachable from deep in an arbitrary JNI callstack, so doing it once here --
-// in the classloader context JNI_OnLoad itself runs in -- is the only fully
-// reliable place. Returning JNI_ERR aborts the load.
+// IreeNative method can run. Caches frequently used classes (as global refs)
+// and method IDs so hot-path invoke() and ThrowJava() avoid per-call FindClass
+// / GetMethodID lookups: FindClass resolves relative to the caller's
+// classloader, which is not reliably reachable from deep in an arbitrary JNI
+// callstack, so doing it once here -- in the classloader context JNI_OnLoad
+// itself runs in -- is both faster and more reliable. Returning JNI_ERR aborts
+// the load and cleans up any partial global refs.
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   JNIEnv* env = nullptr;
   if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) {
     return JNI_ERR;
   }
-  jclass local = env->FindClass("java/lang/RuntimeException");
-  if (local == nullptr) return JNI_ERR;
-  g_runtime_exception = static_cast<jclass>(env->NewGlobalRef(local));
-  env->DeleteLocalRef(local);
+  g_runtime_exception = CacheGlobalClass(env, "java/lang/RuntimeException");
+  g_tensor_class = CacheGlobalClass(env, "org/measly/iree/jni/IreeTensor");
+  g_byte_buffer_class = CacheGlobalClass(env, "java/nio/ByteBuffer");
+  if (g_runtime_exception == nullptr || g_tensor_class == nullptr ||
+      g_byte_buffer_class == nullptr) {
+    goto fail;
+  }
+  g_tensor_ctor =
+      env->GetMethodID(g_tensor_class, "<init>", "(Ljava/nio/ByteBuffer;[JI)V");
+  g_allocate_direct = env->GetStaticMethodID(
+      g_byte_buffer_class, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
+  if (g_tensor_ctor == nullptr || g_allocate_direct == nullptr) {
+    goto fail;
+  }
   return JNI_VERSION_1_8;
-}
 
-// Called at most once, only if the classloader that loaded this library is
-// itself ever unloaded (uncommon for the loader that owns a native library in
-// practice). Releases the cached global reference; nothing else in this file
-// holds process-lifetime native state that needs symmetric teardown here.
-extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
-  JNIEnv* env = nullptr;
-  if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) return;
+fail:
+  if (g_byte_buffer_class != nullptr) {
+    env->DeleteGlobalRef(g_byte_buffer_class);
+    g_byte_buffer_class = nullptr;
+  }
+  if (g_tensor_class != nullptr) {
+    env->DeleteGlobalRef(g_tensor_class);
+    g_tensor_class = nullptr;
+  }
   if (g_runtime_exception != nullptr) {
     env->DeleteGlobalRef(g_runtime_exception);
     g_runtime_exception = nullptr;
   }
+  g_tensor_ctor = nullptr;
+  g_allocate_direct = nullptr;
+  return JNI_ERR;
+}
+
+// Called at most once, only if the classloader that loaded this library is
+// itself ever unloaded (uncommon for the loader that owns a native library in
+// practice). Releases the cached global references; nothing else in this file
+// holds process-lifetime native state that needs symmetric teardown here.
+extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
+  JNIEnv* env = nullptr;
+  if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) return;
+  if (g_byte_buffer_class != nullptr) {
+    env->DeleteGlobalRef(g_byte_buffer_class);
+    g_byte_buffer_class = nullptr;
+  }
+  if (g_tensor_class != nullptr) {
+    env->DeleteGlobalRef(g_tensor_class);
+    g_tensor_class = nullptr;
+  }
+  if (g_runtime_exception != nullptr) {
+    env->DeleteGlobalRef(g_runtime_exception);
+    g_runtime_exception = nullptr;
+  }
+  g_tensor_ctor = nullptr;
+  g_allocate_direct = nullptr;
 }
 
 // Preconditions (see IreeNative.load's javadoc): vmfb, entryPoint, and device
@@ -336,13 +393,20 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     ThrowJava(env, "inputs, shapes, and elementTypes must have the same length");
     return nullptr;
   }
-  std::vector<InputDesc> inputs(static_cast<size_t>(count));
-  std::vector<std::vector<int64_t>> shapes(static_cast<size_t>(count));
+  const size_t n_inputs = static_cast<size_t>(count);
+  std::vector<InputDesc> inputs(n_inputs);
 
-  jint* types = env->GetIntArrayElements(inputTypes, nullptr);
-  if (types == nullptr) {
-    ThrowJava(env, "failed to acquire input element types (out of memory?)");
-    return nullptr;
+  // Bulk-copy inputTypes via GetIntArrayRegion into a stack buffer (avoiding
+  // GetIntArrayElements's heap copy + release overhead under G1GC / -Xcheck:jni).
+  std::array<jint, kStackInputs> stack_types;
+  std::vector<jint> heap_types;
+  jint* types = stack_types.data();
+  if (n_inputs > kStackInputs) {
+    heap_types.resize(n_inputs);
+    types = heap_types.data();
+  }
+  if (count > 0) {
+    env->GetIntArrayRegion(inputTypes, 0, count, types);
   }
 
   for (jsize i = 0; i < count; ++i) {
@@ -351,8 +415,10 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     // into the existing non-direct-buffer rejection.
     void* address = buffer == nullptr ? nullptr : env->GetDirectBufferAddress(buffer);
     const jlong capacity = buffer == nullptr ? 0 : env->GetDirectBufferCapacity(buffer);
+    if (buffer != nullptr) {
+      env->DeleteLocalRef(buffer);
+    }
     if (buffer == nullptr || address == nullptr || capacity < 0) {
-      env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
       ThrowJava(env, "input must be a direct ByteBuffer");
       return nullptr;
     }
@@ -360,41 +426,35 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     jlongArray shapeArray =
         static_cast<jlongArray>(env->GetObjectArrayElement(inputShapes, i));
     if (shapeArray == nullptr) {
-      env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
       ThrowJava(env, "input shape is null");
       return nullptr;
     }
     const jsize rank = env->GetArrayLength(shapeArray);
-    shapes[i].resize(static_cast<size_t>(rank));
-    env->GetLongArrayRegion(shapeArray, 0, rank,
-                            reinterpret_cast<jlong*>(shapes[i].data()));
+    auto& shape = inputs[static_cast<size_t>(i)].shape;
+    shape.resize(static_cast<size_t>(rank));
+    if (rank > 0) {
+      env->GetLongArrayRegion(shapeArray, 0, rank,
+                              reinterpret_cast<jlong*>(shape.data()));
+    }
+    env->DeleteLocalRef(shapeArray);
 
-    inputs[i].data = address;
-    inputs[i].nbytes = static_cast<size_t>(capacity);
-    inputs[i].shape = shapes[i];
-    inputs[i].elementType = static_cast<int32_t>(types[i]);
+    inputs[static_cast<size_t>(i)].data = address;
+    inputs[static_cast<size_t>(i)].nbytes = static_cast<size_t>(capacity);
+    inputs[static_cast<size_t>(i)].elementType = static_cast<int32_t>(types[i]);
   }
-  env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
 
-  // The four output-side lookups are hoisted ABOVE InvokeViews() on purpose:
-  // none of them depend on the invocation, and once InvokeViews() succeeds the
-  // runtime holds output views that only ReleaseOutputs() frees. Looking them
-  // up here means a failure (a pending exception -- OutOfMemoryError during
-  // class loading, or NoSuchMethodError against a mismatched IreeTensor) is
-  // just an early return with no views live, instead of four more paths that
-  // have to remember to release. All four are also loop-invariant, so this is
-  // where they belong anyway: one lookup each, no per-iteration local-ref
-  // accumulation in the output loop below.
-  jclass tensor_class = env->FindClass("org/measly/iree/jni/IreeTensor");
-  if (tensor_class == nullptr) return nullptr;
-  jmethodID ctor = env->GetMethodID(tensor_class, "<init>",
-                                    "(Ljava/nio/ByteBuffer;[JI)V");
-  if (ctor == nullptr) return nullptr;
-  jclass bb = env->FindClass("java/nio/ByteBuffer");
-  if (bb == nullptr) return nullptr;
-  jmethodID allocate = env->GetStaticMethodID(bb, "allocateDirect",
-                                              "(I)Ljava/nio/ByteBuffer;");
-  if (allocate == nullptr) return nullptr;
+  // Use JNI_OnLoad-cached classes and method IDs (zero per-call FindClass /
+  // GetMethodID lookups). Both global refs are guaranteed non-null whenever
+  // JNI_OnLoad succeeded.
+  jclass tensor_class = g_tensor_class;
+  jmethodID ctor = g_tensor_ctor;
+  jclass bb = g_byte_buffer_class;
+  jmethodID allocate = g_allocate_direct;
+  if (tensor_class == nullptr || ctor == nullptr || bb == nullptr ||
+      allocate == nullptr) {
+    ThrowJava(env, "IREE JNI class cache uninitialized");
+    return nullptr;
+  }
 
   std::vector<measly::iree::OutputLayout> layouts;
   try {
@@ -522,12 +582,20 @@ Java_org_measly_iree_jni_IreeNative_lastImportOutcomes(JNIEnv* env, jclass,
     // fail once the array exists at the exact size.
     return nullptr;
   }
-  std::vector<jint> values(outcomes.size());
+  std::array<jint, kStackInputs> stack_values;
+  std::vector<jint> heap_values;
+  jint* values = stack_values.data();
+  if (outcomes.size() > kStackInputs) {
+    heap_values.resize(outcomes.size());
+    values = heap_values.data();
+  }
   for (size_t i = 0; i < outcomes.size(); ++i) {
     values[i] = outcomes[i] == IreeRuntime::ImportOutcome::kWrapped ? 1 : 0;
   }
-  env->SetIntArrayRegion(result, 0, static_cast<jsize>(values.size()),
-                         values.data());
+  if (!outcomes.empty()) {
+    env->SetIntArrayRegion(result, 0, static_cast<jsize>(outcomes.size()),
+                           values);
+  }
   return result;
 }
 
