@@ -81,6 +81,36 @@ class IreeNativeTest {
         }
     }
 
+    @Test
+    void loadFileSupportsReadAndMmap() throws Exception {
+        String path = modelResource("add.vmfb").toString();
+        for (boolean mmap : new boolean[] {false, true}) {
+            long handle =
+                    IreeNative.loadFile(
+                            path, ENTRY_POINT, "local-sync", new String[0], new String[0], mmap);
+            assertTrue(handle != 0L);
+            try {
+                assertArrayEquals(ADD_SUM, invokeAdd(handle), 1e-6f);
+            } finally {
+                IreeNative.close(handle);
+            }
+        }
+    }
+
+    @Test
+    void loadFileRejectsNullPath() {
+        assertThrows(
+                RuntimeException.class,
+                () ->
+                        IreeNative.loadFile(
+                                null,
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[0],
+                                new String[0],
+                                false));
+    }
+
     /**
      * The answer this project exists to produce: does a Java direct ByteBuffer
      * meet IREE's import preconditions, or does it silently stage a copy? The

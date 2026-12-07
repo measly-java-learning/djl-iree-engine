@@ -940,3 +940,35 @@ TEST_CASE("InvokeBorrowed recovers cleanly from callback throw and invalid shape
 
   measly::iree::AlignedFree(block);
 }
+
+TEST_CASE("LoadFromFile supports both kRead and kMmap modes", "[runtime][load]") {
+  const auto mode = GENERATE(IreeRuntime::VmfbLoadMode::kRead,
+                             IreeRuntime::VmfbLoadMode::kMmap);
+  auto runtime = IreeRuntime::LoadFromFile(
+      kAddVmfb, kEntryPoint, "local-sync", {},
+      IreeRuntime::StagingMode::kCachedMapWrite, mode);
+  REQUIRE(runtime != nullptr);
+
+  const float lhs[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float rhs[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  std::vector<measly::iree::InputDesc> inputs = {
+      {lhs, sizeof(lhs), {4}, kF32},
+      {rhs, sizeof(rhs), {4}, kF32},
+  };
+  auto outputs = runtime->Invoke(inputs);
+  REQUIRE(outputs.size() == 1);
+  const float* result = reinterpret_cast<const float*>(outputs[0].data.data());
+  REQUIRE(result[0] == 11.0f);
+  REQUIRE(result[3] == 44.0f);
+}
+
+TEST_CASE("LoadFromFile rejects a nonexistent path", "[runtime][load][errors]") {
+  const auto mode = GENERATE(IreeRuntime::VmfbLoadMode::kRead,
+                             IreeRuntime::VmfbLoadMode::kMmap);
+  REQUIRE_THROWS_AS(
+      IreeRuntime::LoadFromFile("/nonexistent/djl-iree-engine/missing.vmfb",
+                                kEntryPoint, "local-sync", {},
+                                IreeRuntime::StagingMode::kAllocatePerCall,
+                                mode),
+      std::runtime_error);
+}

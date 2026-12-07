@@ -273,14 +273,92 @@ Java_org_measly_iree_jni_IreeNative_load(JNIEnv* env, jclass,
 
   try {
     // Staging default: kCachedMapWrite — the fastest cached-staging mode
-    // measured in docs/2026-08-04-staging-and-output-findings.md. The staged
-    // fallback reuses a grow-only per-slot staging buffer instead of
-    // allocating a fresh HAL buffer per call, recovering ~85% of the
-    // staged-vs-wrapped delta at >= 4 MB. ImportOutcome means the same thing
-    // in every mode (kStaged means "copied"). The other Load overloads select
-    // kAllocatePerCall for the native tests/harness.
-    auto runtime = IreeRuntime::Load(bytes, entry_copy, driver_copy, parameters,
+    // measured in docs/2026-08-04-staging-and-output-findings.md. Move `bytes`
+    // into Load() so the vmfb buffer is not copied a second time in C++.
+    auto runtime = IreeRuntime::Load(std::move(bytes), entry_copy, driver_copy,
+                                     parameters,
                                      IreeRuntime::StagingMode::kCachedMapWrite);
+    return static_cast<jlong>(reinterpret_cast<intptr_t>(runtime.release()));
+  } catch (const std::exception& e) {
+    ThrowJava(env, e.what());
+    return 0;
+  }
+}
+
+// Loads a .vmfb directly from a filesystem path via IREE's file_contents API,
+// avoiding JVM byte[] allocation and intermediate copies. When |mmap| is true,
+// maps the file read-only so the OS shares clean constant/weight pages across
+// instances; when false (the default), reads the file once into native memory
+// so later in-place file replacement cannot SIGBUS a live session.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_measly_iree_jni_IreeNative_loadFile(JNIEnv* env, jclass,
+                                             jstring vmfbPath,
+                                             jstring entryPoint,
+                                             jstring device,
+                                             jobjectArray paramScopes,
+                                             jobjectArray paramPaths,
+                                             jboolean mmap) {
+  if (vmfbPath == nullptr) {
+    ThrowJava(env, "vmfbPath was null");
+    return 0;
+  }
+  const char* path_chars = env->GetStringUTFChars(vmfbPath, nullptr);
+  if (path_chars == nullptr) {
+    ThrowJava(env, "vmfbPath was null");
+    return 0;
+  }
+  std::string path_copy(path_chars);
+  env->ReleaseStringUTFChars(vmfbPath, path_chars);
+
+  if (entryPoint == nullptr) {
+    ThrowJava(env, "entryPoint was null");
+    return 0;
+  }
+  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
+  if (entry == nullptr) {
+    ThrowJava(env, "entryPoint was null");
+    return 0;
+  }
+  std::string entry_copy(entry);
+  env->ReleaseStringUTFChars(entryPoint, entry);
+
+  if (device == nullptr) {
+    ThrowJava(env, "device was null");
+    return 0;
+  }
+  const char* drv = env->GetStringUTFChars(device, nullptr);
+  if (drv == nullptr) {
+    ThrowJava(env, "device was null");
+    return 0;
+  }
+  std::string driver_copy(drv);
+  env->ReleaseStringUTFChars(device, drv);
+
+  if (paramScopes == nullptr || paramPaths == nullptr) {
+    ThrowJava(env, "paramScopes and paramPaths must not be null");
+    return 0;
+  }
+  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
+    ThrowJava(env, "paramScopes and paramPaths must have the same length");
+    return 0;
+  }
+  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
+  if (env->ExceptionCheck()) return 0;
+  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
+  if (env->ExceptionCheck()) return 0;
+
+  std::vector<ParameterScope> parameters;
+  parameters.reserve(scope_strings.size());
+  for (size_t i = 0; i < scope_strings.size(); ++i) {
+    parameters.push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  }
+
+  try {
+    const auto load_mode = mmap == JNI_TRUE ? IreeRuntime::VmfbLoadMode::kMmap
+                                            : IreeRuntime::VmfbLoadMode::kRead;
+    auto runtime = IreeRuntime::LoadFromFile(
+        path_copy, entry_copy, driver_copy, parameters,
+        IreeRuntime::StagingMode::kCachedMapWrite, load_mode);
     return static_cast<jlong>(reinterpret_cast<intptr_t>(runtime.release()));
   } catch (const std::exception& e) {
     ThrowJava(env, e.what());

@@ -117,6 +117,15 @@ class IreeRuntime {
   // kStaged in every mode — a copy still happened.
   enum class StagingMode { kAllocatePerCall = 0, kCachedMapWrite, kCachedTransfer };
 
+  // How LoadFromFile() reads the .vmfb bytecode file into memory.
+  // - kRead (default): reads the file once directly into native memory (no JVM
+  //   heap copy); safe if the file is later overwritten or deleted on disk.
+  // - kMmap: memory-maps the file read-only via iree_io_file_contents_map so
+  //   the OS shares clean weight/constant pages across instances and skips the
+  //   load-time read copy. Callers must not truncate/overwrite the file in
+  //   place while the runtime is open (POSIX SIGBUS hazard).
+  enum class VmfbLoadMode { kRead = 0, kMmap };
+
   // Throws std::runtime_error on failure. The vmfb bytes are COPIED: IREE's
   // append-from-memory with a null allocator does not take ownership, so the
   // data must outlive the session and we own that lifetime ourselves.
@@ -143,6 +152,23 @@ class IreeRuntime {
                                            std::string_view driver,
                                            std::span<const ParameterScope> parameters,
                                            StagingMode staging);
+
+  // Move overload: takes ownership of |vmfb| without copying it again.
+  static std::unique_ptr<IreeRuntime> Load(std::vector<std::byte>&& vmfb,
+                                           std::string_view entryPoint,
+                                           std::string_view driver,
+                                           std::span<const ParameterScope> parameters,
+                                           StagingMode staging);
+
+  // Loads a .vmfb directly from disk via IREE's file_contents API (kRead or
+  // kMmap), eliminating JVM byte[] and intermediate C++ buffer copies.
+  static std::unique_ptr<IreeRuntime> LoadFromFile(
+      std::string_view vmfbPath,
+      std::string_view entryPoint,
+      std::string_view driver = "local-sync",
+      std::span<const ParameterScope> parameters = {},
+      StagingMode staging = StagingMode::kAllocatePerCall,
+      VmfbLoadMode loadMode = VmfbLoadMode::kRead);
 
   // Releases the session, device, and instance (in that order — see the
   // member declaration order in RuntimeState) and the retained vmfb copy.

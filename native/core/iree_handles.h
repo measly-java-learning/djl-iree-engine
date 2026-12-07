@@ -2,6 +2,7 @@
 #define MEASLY_IREE_HANDLES_H
 
 #include <memory>
+#include "iree/io/file_contents.h"
 #include "iree/io/file_handle.h"
 #include "iree/io/parameter_index.h"
 #include "iree/io/parameter_provider.h"
@@ -39,6 +40,9 @@ struct BufferDeleter {
 struct FileHandleDeleter {
   void operator()(iree_io_file_handle_t* p) const { iree_io_file_handle_release(p); }
 };
+struct FileContentsDeleter {
+  void operator()(iree_io_file_contents_t* p) const { iree_io_file_contents_free(p); }
+};
 struct ParameterIndexDeleter {
   void operator()(iree_io_parameter_index_t* p) const { iree_io_parameter_index_release(p); }
 };
@@ -57,6 +61,7 @@ using SessionPtr = std::unique_ptr<iree_runtime_session_t, SessionDeleter>;
 using BufferViewPtr = std::unique_ptr<iree_hal_buffer_view_t, BufferViewDeleter>;
 using BufferPtr = std::unique_ptr<iree_hal_buffer_t, BufferDeleter>;
 using FileHandlePtr = std::unique_ptr<iree_io_file_handle_t, FileHandleDeleter>;
+using FileContentsPtr = std::unique_ptr<iree_io_file_contents_t, FileContentsDeleter>;
 using ParameterIndexPtr = std::unique_ptr<iree_io_parameter_index_t, ParameterIndexDeleter>;
 using ParameterProviderPtr =
     std::unique_ptr<iree_io_parameter_provider_t, ParameterProviderDeleter>;

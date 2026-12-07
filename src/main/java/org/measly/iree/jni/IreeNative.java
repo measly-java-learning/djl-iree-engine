@@ -67,6 +67,33 @@ public final class IreeNative {
     }
 
     /**
+     * Loads a compiled {@code .vmfb} program directly from a filesystem path into a new native
+     * runtime and returns an opaque handle to it, avoiding JVM {@code byte[]} and intermediate
+     * copy overhead.
+     *
+     * <p>When {@code mmap} is {@code false} (the default), the file is read once directly into
+     * native memory, so later modifications or deletion of the file cannot fault a live runtime.
+     * When {@code mmap} is {@code true}, the file is memory-mapped read-only so the OS can share
+     * clean constant/weight pages across model instances without a load-time read copy; callers
+     * must not truncate or overwrite the file in place while the handle is open.
+     *
+     * @param vmfbPath filesystem path to the compiled {@code .vmfb} file
+     * @param entryPoint the exported function name this runtime will invoke
+     * @param device the IREE HAL driver name
+     * @param paramScopes runtime scope name for each parameter archive, parallel to
+     *     {@code paramPaths}; empty for a model without parameters
+     * @param paramPaths filesystem path for each parameter archive, parallel to
+     *     {@code paramScopes}
+     * @param mmap {@code true} to memory-map the {@code .vmfb} read-only, {@code false} to read
+     *     it into native memory
+     * @return an opaque, non-zero native handle
+     * @throws RuntimeException if any argument precondition is violated, if the file cannot be
+     *     opened/mapped, if the driver is unknown or unavailable, or if loading fails
+     */
+    public static native long loadFile(String vmfbPath, String entryPoint, String device,
+                                       String[] paramScopes, String[] paramPaths, boolean mmap);
+
+    /**
      * Runs the loaded model once and returns its outputs.
      *
      * <p>{@code handle} must be a still-open handle from {@link #load}. {@code inputs},

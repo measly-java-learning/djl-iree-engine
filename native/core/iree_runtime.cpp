@@ -14,6 +14,7 @@
 #include "core/iree_handles.h"
 #include "core/iree_status.h"
 #include "iree/hal/buffer_view_util.h"
+#include "iree/io/file_contents.h"
 #include "iree/io/file_handle.h"
 #include "iree/io/formats/parser_registry.h"
 #include "iree/io/parameter_index.h"
@@ -81,10 +82,13 @@ struct InputSlot {
 // re-checking that this dependency chain still holds; see also the per-field
 // comments below on why vmfb is declared first.
 struct RuntimeState {
-  // Owns a copy of the flatbuffer. append_bytecode_module_from_memory with a
-  // null allocator does NOT copy, so these bytes must outlive the session.
-  // Declared first so it is destroyed last.
+  // Owns the flatbuffer backing memory — either an owned byte vector (from
+  // Load()) or an IREE file-contents allocation/mapping (from LoadFromFile()).
+  // append_bytecode_module_from_memory with a null allocator does NOT copy, so
+  // whichever backing store is active must outlive |session|. Declared first so
+  // both are destroyed last (after session, device, and instance).
   std::vector<std::byte> vmfb;
+  FileContentsPtr vmfbFileContents;
   std::string entryPoint;
   InstancePtr instance;
   DevicePtr device;
@@ -165,15 +169,14 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
   return Load(vmfb, entryPoint, driver, parameters, StagingMode::kAllocatePerCall);
 }
 
-std::unique_ptr<IreeRuntime> IreeRuntime::Load(
-    std::span<const std::byte> vmfb, std::string_view entryPoint,
-    std::string_view driver, std::span<const ParameterScope> parameters,
-    IreeRuntime::StagingMode staging) {
-  auto state = std::make_unique<RuntimeState>();
-  state->stagingMode = staging;
-  state->vmfb.assign(vmfb.begin(), vmfb.end());
-  state->entryPoint = std::string(entryPoint);
+namespace {
 
+// Shared setup for Load() and LoadFromFile(): assumes |state| already owns its
+// flatbuffer backing store (state->vmfb or state->vmfbFileContents), which is
+// passed as |vmfb_span| and must outlive state->session.
+std::unique_ptr<IreeRuntime> InitializeRuntimeState(
+    std::unique_ptr<RuntimeState> state, iree_const_byte_span_t vmfb_span,
+    std::string_view driver, std::span<const ParameterScope> parameters) {
   iree_runtime_instance_options_t options;
   iree_runtime_instance_options_initialize(&options);
   iree_runtime_instance_options_use_all_available_drivers(&options);
@@ -228,21 +231,7 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
       //    below, to parse the index (irpa_parser.c:334), then unmaps it.
       //    Locally scoped: the parameter index retains the file handle for
       //    every FILE-backed entry it is given (verified by source reading,
-      //    io/parameter_index.c:185, FILE branch). This retain is
-      //    LOAD-BEARING, not defensive: the index stores only {handle,
-      //    offset} per entry (irpa_parser.c:140-152), so no parameter bytes
-      //    are resident yet -- they are pread() later, at io_parameters.load
-      //    time, through this same retained handle (parameter_index_provider.c:147,
-      //    fd_file.c:311). The evidence is an ASan differential against the
-      //    FILE-backed scale_weights_zero.irpa fixture: dropping this local
-      //    handle right after parse still reads clean through the index's
-      //    retained reference, where a missing retain would leave the later
-      //    pread on a freed handle and a closed fd. (Golden output alone
-      //    cannot show this -- the fixture is zeroed, so a silently-zeroed
-      //    buffer looks identical.) See iree_params_test.cpp's "golden vector:
-      //    FILE-backed (zeroed) archive" case and
-      //    docs/2026-07-25-irpa-spike-findings.md. Line numbers cite IREE at
-      //    the pinned commit e4a3b0405d.
+      //    io/parameter_index.c:185, FILE branch).
       iree_io_file_handle_t* raw_file = nullptr;
       IREE_CHECK_OR_THROW(iree_io_file_handle_open(
           IREE_IO_FILE_MODE_READ | IREE_IO_FILE_MODE_RANDOM_ACCESS,
@@ -261,13 +250,7 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
           iree_make_string_view(param.path.data(), param.path.size()),
           scoped_file.get(), scoped_index.get(),
           iree_allocator_system()));
-      // Explicit release right here, not left to scope-exit ordering (which
-      // would actually run at the end of this loop iteration, after step 3,
-      // since scoped_file is declared before scoped_index and destroys in
-      // reverse order). Safe at exactly this point because the index has
-      // already taken its own reference to the handle inside
-      // iree_io_parse_file_index (retain at parameter_index.c:185), so nothing
-      // here needs to outlive this line.
+      // Explicit release right here: the index has already retained the handle.
       scoped_file.reset();
 
       // 3. Wrap in a provider bound to the caller's scope name.
@@ -283,8 +266,7 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
 
     // 4. One module for all providers -- module_create takes an array, so
     //    multiple scopes need one module, not several. Locally scoped: the
-    //    session/context retains the module (session.h:143, verified under
-    //    ASan), so state does not need a paramsModule field either.
+    //    session/context retains the module (verified under ASan).
     iree_vm_module_t* raw_module = nullptr;
     IREE_CHECK_OR_THROW(iree_io_parameters_module_create(
         iree_runtime_instance_vm_instance(state->instance.get()),
@@ -299,9 +281,7 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
   }
 
   IREE_CHECK_OR_THROW(iree_runtime_session_append_bytecode_module_from_memory(
-      state->session.get(),
-      iree_make_const_byte_span(state->vmfb.data(), state->vmfb.size()),
-      iree_allocator_null()));
+      state->session.get(), vmfb_span, iree_allocator_null()));
 
   // Resolve the entry point once at load time (failing fast if missing) and
   // initialize the reusable call state (pre-allocating input/output VM lists).
@@ -314,6 +294,54 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
   state->call.mark_initialized();
 
   return std::make_unique<IreeRuntime>(std::move(state));
+}
+
+}  // namespace
+
+std::unique_ptr<IreeRuntime> IreeRuntime::Load(
+    std::span<const std::byte> vmfb, std::string_view entryPoint,
+    std::string_view driver, std::span<const ParameterScope> parameters,
+    IreeRuntime::StagingMode staging) {
+  std::vector<std::byte> copy(vmfb.begin(), vmfb.end());
+  return Load(std::move(copy), entryPoint, driver, parameters, staging);
+}
+
+std::unique_ptr<IreeRuntime> IreeRuntime::Load(
+    std::vector<std::byte>&& vmfb, std::string_view entryPoint,
+    std::string_view driver, std::span<const ParameterScope> parameters,
+    IreeRuntime::StagingMode staging) {
+  auto state = std::make_unique<RuntimeState>();
+  state->stagingMode = staging;
+  state->vmfb = std::move(vmfb);
+  state->entryPoint = std::string(entryPoint);
+  const iree_const_byte_span_t vmfb_span =
+      iree_make_const_byte_span(state->vmfb.data(), state->vmfb.size());
+  return InitializeRuntimeState(std::move(state), vmfb_span, driver, parameters);
+}
+
+std::unique_ptr<IreeRuntime> IreeRuntime::LoadFromFile(
+    std::string_view vmfbPath, std::string_view entryPoint,
+    std::string_view driver, std::span<const ParameterScope> parameters,
+    IreeRuntime::StagingMode staging, IreeRuntime::VmfbLoadMode loadMode) {
+  auto state = std::make_unique<RuntimeState>();
+  state->stagingMode = staging;
+  state->entryPoint = std::string(entryPoint);
+
+  iree_io_file_contents_t* raw_contents = nullptr;
+  const iree_string_view_t path_view =
+      iree_make_string_view(vmfbPath.data(), vmfbPath.size());
+  if (loadMode == VmfbLoadMode::kMmap) {
+    IREE_CHECK_OR_THROW(iree_io_file_contents_map(
+        path_view, IREE_IO_FILE_ACCESS_READ, iree_allocator_system(),
+        &raw_contents));
+  } else {
+    IREE_CHECK_OR_THROW(iree_io_file_contents_read(
+        path_view, iree_allocator_system(), &raw_contents));
+  }
+  state->vmfbFileContents.reset(raw_contents);
+  return InitializeRuntimeState(
+      std::move(state), state->vmfbFileContents->const_buffer, driver,
+      parameters);
 }
 
 std::span<const IreeRuntime::ImportOutcome> IreeRuntime::lastImportOutcomes() const {
