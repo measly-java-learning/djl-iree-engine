@@ -1,0 +1,8 @@
+{
+  global:
+    JNI_OnLoad;
+    JNI_OnUnload;
+    Java_org_measly_iree_jni_IreeNative_*;
+  local:
+    *;
+};
