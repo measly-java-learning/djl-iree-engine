@@ -802,3 +802,141 @@ TEST_CASE("StatisticsAvailable answers without a runtime and agrees with Stats")
   auto runtime = IreeRuntime::Load(vmfb, kEntryPoint, "local-sync");
   REQUIRE(runtime->Stats().statisticsAvailable == standalone);
 }
+
+// --- Zero-alloc InvokeBorrowed + reusable call + cached staging views --------
+
+TEST_CASE("InvokeBorrowed materializes golden output and auto-releases views",
+          "[runtime][borrowed]") {
+  auto bytes = ReadFile(kAddVmfb);
+  auto runtime = IreeRuntime::Load(bytes, kEntryPoint, "local-sync", {},
+                                   IreeRuntime::StagingMode::kCachedMapWrite);
+
+  float* lhs = static_cast<float*>(measly::iree::AlignedAlloc(4 * sizeof(float)));
+  float* rhs = static_cast<float*>(measly::iree::AlignedAlloc(4 * sizeof(float)));
+  for (int i = 0; i < 4; ++i) {
+    lhs[i] = static_cast<float>(i + 1);
+    rhs[i] = static_cast<float>((i + 1) * 10);
+  }
+  const int64_t shape_arr[1] = {4};
+  const measly::iree::InputView inputs[2] = {
+      {lhs, 4 * sizeof(float), shape_arr, kF32},
+      {rhs, 4 * sizeof(float), shape_arr, kF32},
+  };
+
+  float dst[4] = {};
+  bool callback_ran = false;
+  runtime->InvokeBorrowed(
+      inputs, [&](std::span<const measly::iree::OutputView> outputs) {
+        callback_ran = true;
+        REQUIRE(outputs.size() == 1);
+        REQUIRE(outputs[0].shape.size() == 1);
+        REQUIRE(outputs[0].shape[0] == 4);
+        REQUIRE(outputs[0].elementType == kF32);
+        REQUIRE(outputs[0].nbytes == 4 * sizeof(float));
+        runtime->ReadOutput(0, dst);
+        REQUIRE_THROWS_AS(runtime->ReadOutput(1, dst), std::out_of_range);
+      });
+  REQUIRE(callback_ran);
+  REQUIRE(dst[0] == 11.0f);
+  REQUIRE(dst[3] == 44.0f);
+  REQUIRE(runtime->lastImportOutcomes()[0] == IreeRuntime::ImportOutcome::kWrapped);
+  REQUIRE(runtime->lastImportOutcomes()[1] == IreeRuntime::ImportOutcome::kWrapped);
+  // Output views were released automatically on callback return.
+  REQUIRE_THROWS_AS(runtime->ReadOutput(0, dst), std::out_of_range);
+
+  // Immediately poison/free aligned inputs under ASan, then invoke again with
+  // fresh buffers to prove the reusable call retained no dangling pointers.
+  measly::iree::AlignedFree(lhs);
+  measly::iree::AlignedFree(rhs);
+
+  float* lhs2 = static_cast<float*>(measly::iree::AlignedAlloc(4 * sizeof(float)));
+  float* rhs2 = static_cast<float*>(measly::iree::AlignedAlloc(4 * sizeof(float)));
+  for (int i = 0; i < 4; ++i) {
+    lhs2[i] = 2.0f;
+    rhs2[i] = 3.0f;
+  }
+  const measly::iree::InputView inputs2[2] = {
+      {lhs2, 4 * sizeof(float), shape_arr, kF32},
+      {rhs2, 4 * sizeof(float), shape_arr, kF32},
+  };
+  runtime->InvokeBorrowed(
+      inputs2, [&](std::span<const measly::iree::OutputView> outputs) {
+        REQUIRE(outputs.size() == 1);
+        runtime->ReadOutput(0, dst);
+      });
+  REQUIRE(dst[0] == 5.0f);
+  REQUIRE(dst[3] == 5.0f);
+
+  measly::iree::AlignedFree(lhs2);
+  measly::iree::AlignedFree(rhs2);
+}
+
+TEST_CASE("InvokeBorrowed recovers cleanly from callback throw and invalid shapes",
+          "[runtime][borrowed]") {
+  auto bytes = ReadFile(kAddVmfb);
+  auto runtime = IreeRuntime::Load(bytes, kEntryPoint, "local-sync", {},
+                                   IreeRuntime::StagingMode::kCachedMapWrite);
+
+  // Deliberately misaligned buffers to exercise cached staging + cached views.
+  auto* block = static_cast<std::byte*>(measly::iree::AlignedAlloc(256));
+  auto* lhs = reinterpret_cast<float*>(block + 4);
+  auto* rhs = reinterpret_cast<float*>(block + 128 + 4);
+  const float lhs_vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const float rhs_vals[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  std::memcpy(lhs, lhs_vals, sizeof(lhs_vals));
+  std::memcpy(rhs, rhs_vals, sizeof(rhs_vals));
+  const int64_t ok_shape[1] = {4};
+  const measly::iree::InputView ok_inputs[2] = {
+      {lhs, 4 * sizeof(float), ok_shape, kF32},
+      {rhs, 4 * sizeof(float), ok_shape, kF32},
+  };
+
+  // 1. First valid call populates static-shape cache and cached staging views.
+  float dst[4] = {};
+  runtime->InvokeBorrowed(
+      ok_inputs, [&](std::span<const measly::iree::OutputView>) {
+        runtime->ReadOutput(0, dst);
+      });
+  REQUIRE(dst[0] == 11.0f);
+
+  // 2. Callback throwing must reset the reusable call and release output views.
+  REQUIRE_THROWS_AS(
+      runtime->InvokeBorrowed(
+          ok_inputs, [&](std::span<const measly::iree::OutputView>) {
+            throw std::runtime_error("synthetic callback failure");
+          }),
+      std::runtime_error);
+  REQUIRE_THROWS_AS(runtime->ReadOutput(0, dst), std::out_of_range);
+
+  // 3. Invalid shapes (negative dim + short buffer) must not poison the shape
+  //    cache or cached staging views for the follow-up valid call.
+  const int64_t neg_shape[1] = {-4};
+  const measly::iree::InputView bad_neg[2] = {
+      {lhs, 4 * sizeof(float), neg_shape, kF32},
+      {rhs, 4 * sizeof(float), ok_shape, kF32},
+  };
+  REQUIRE_THROWS_AS(
+      runtime->InvokeBorrowed(
+          bad_neg, [&](std::span<const measly::iree::OutputView>) {}),
+      std::runtime_error);
+
+  const measly::iree::InputView bad_short[2] = {
+      {lhs, sizeof(float), ok_shape, kF32},
+      {rhs, 4 * sizeof(float), ok_shape, kF32},
+  };
+  REQUIRE_THROWS_AS(
+      runtime->InvokeBorrowed(
+          bad_short, [&](std::span<const measly::iree::OutputView>) {}),
+      std::runtime_error);
+
+  // 4. Subsequent valid call still produces the golden output.
+  std::memset(dst, 0, sizeof(dst));
+  runtime->InvokeBorrowed(
+      ok_inputs, [&](std::span<const measly::iree::OutputView>) {
+        runtime->ReadOutput(0, dst);
+      });
+  REQUIRE(dst[0] == 11.0f);
+  REQUIRE(dst[3] == 44.0f);
+
+  measly::iree::AlignedFree(block);
+}

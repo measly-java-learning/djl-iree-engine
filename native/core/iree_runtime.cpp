@@ -6,8 +6,11 @@
 // types and functions this file defines.
 #include "core/iree_runtime.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
+#include "core/aligned_alloc.h"
 #include "core/iree_handles.h"
 #include "core/iree_status.h"
 #include "iree/hal/buffer_view_util.h"
@@ -15,10 +18,18 @@
 #include "iree/io/formats/parser_registry.h"
 #include "iree/io/parameter_index.h"
 #include "iree/io/parameter_index_provider.h"
+#include "iree/modules/hal/types.h"
 #include "iree/modules/io/parameters/module.h"
 #include "iree/runtime/api.h"
 
 namespace measly::iree {
+
+// iree_hal_dim_t is iree_host_size_t (64-bit unsigned on 64-bit targets).
+// Valid tensor dimensions are non-negative and <= INT64_MAX, so layout
+// compatibility lets InputView/OutputView pass shape pointers across IREE's C
+// API without per-call temporary std::vector<iree_hal_dim_t> copies.
+static_assert(sizeof(iree_hal_dim_t) == sizeof(int64_t),
+              "iree_hal_dim_t/int64_t size mismatch");
 
 namespace {
 std::atomic<int64_t> g_runtimes_live{0};
@@ -36,13 +47,39 @@ bool StatisticsAvailable() {
 #endif
 }
 
+// Per-input-slot state retained across calls on a runtime:
+// - Static-shape validation cache: avoids repeating 64-bit division overflow
+//   checks in RequireInputCoversShape when an input's shape and element type
+//   are unchanged from the prior call.
+// - Grow-only staging buffer + cached buffer view (kCached* modes): reuses
+//   both the backing HAL buffer and its immutable buffer-view descriptor when
+//   buffer capacity, shape, and element type are unchanged.
+//
+// Teardown ordering: cachedStagingView is declared AFTER stagingBuffer so the
+// view releases its reference to the buffer before stagingBuffer releases.
+struct InputSlot {
+  std::vector<int64_t> validatedShape;
+  int32_t validatedElementType = 0;
+  uint64_t validatedRequiredBytes = 0;
+  bool hasValidatedShape = false;
+
+  BufferPtr stagingBuffer;
+  iree_device_size_t stagingCapacity = 0;
+
+  BufferViewPtr cachedStagingView;
+  std::vector<int64_t> viewShape;
+  int32_t viewElementType = 0;
+};
+
 // Teardown ordering: members destruct in reverse declaration order, and that
-// reverse order is what keeps this safe. pendingOutputs (buffer views) and
-// cachedStaging (buffers, further down) release before session; session
-// releases before device; device releases before instance -- each handle
-// only ever tears down after everything that could reference it. Do not
-// reorder these fields without re-checking that this dependency chain still
-// holds; see also the per-field comments below on why vmfb is declared first.
+// reverse order is what keeps this safe. borrowedOutputPtrs and
+// outputViewsScratch (non-owning) clear first; call (VM input/output lists)
+// deinitializes before pendingOutputs and inputSlots; pendingOutputs and
+// inputSlots release before session; session releases before device; device
+// releases before instance -- each handle only ever tears down after
+// everything that could reference it. Do not reorder these fields without
+// re-checking that this dependency chain still holds; see also the per-field
+// comments below on why vmfb is declared first.
 struct RuntimeState {
   // Owns a copy of the flatbuffer. append_bytecode_module_from_memory with a
   // null allocator does NOT copy, so these bytes must outlive the session.
@@ -60,40 +97,51 @@ struct RuntimeState {
   // the ownership table and the FILE-backed differential in
   // docs/2026-07-25-irpa-spike-findings.md for the full evidence.
   SessionPtr session;
+  // Resolved once at Load() to avoid per-call function-name lookup.
+  iree_vm_function_t entryFunction{};
   std::vector<IreeRuntime::ImportOutcome> lastImportOutcomes;
 
-  // Cumulative import outcomes, for the observability snapshot. Incremented in
-  // RunCall, which is the single input-preparation path for both Invoke and
-  // InvokeViews. Atomic with relaxed ordering: RunCall writes them from the
-  // model's thread while Stats() may read them from a monitoring poll, and a
-  // bare uint64_t would be a data race. Relaxed is sufficient — each counter is
-  // a standalone cumulative count with no ordering constraints against the read
-  // side (the reader needs no happens-before edge to a specific call).
+  // Cumulative import outcomes, for the observability snapshot. Updated once
+  // per call in RunCallInPlace, which is the single input-preparation path for
+  // Invoke, InvokeViews, and InvokeBorrowed. Atomic with relaxed ordering:
+  // RunCallInPlace writes them from the model's thread while Stats() may read
+  // them from a monitoring poll, and a bare uint64_t would be a data race.
+  // Relaxed is sufficient — each counter is a standalone cumulative count with
+  // no ordering constraints against the read side.
   std::atomic<uint64_t> wrappedImports{0};
   std::atomic<uint64_t> stagedImports{0};
 
   // Staged-input fallback policy. The cached modes retain one grow-only
-  // staging buffer PER INPUT SLOT for the runtime's lifetime — see
-  // ImportOrCopy. Lock-free by contract: Invoke/InvokeViews are single-flight
-  // per model (README: forward() is not thread-safe on the same model).
+  // staging buffer (and cached buffer view) PER INPUT SLOT for the runtime's
+  // lifetime — see ImportOrStageInput. Lock-free by contract:
+  // Invoke/InvokeViews/InvokeBorrowed are single-flight per model (README:
+  // forward() is not thread-safe on the same model).
   IreeRuntime::StagingMode stagingMode = IreeRuntime::StagingMode::kAllocatePerCall;
-  std::vector<BufferPtr> cachedStaging;
-  std::vector<iree_device_size_t> cachedStagingSizes;
+  std::vector<InputSlot> inputSlots;
 
-  // Running sum of cachedStagingSizes, maintained alongside it in ImportOrCopy.
-  // Stats() reads THIS rather than iterating the vector, which would be a data
-  // race: the vector reallocates on resize() and its elements are written on
-  // every slot regrowth, both from the model's thread, while a monitoring poll
-  // reads from another. Iterating it was undefined behavior, not an approximate
-  // read. One relaxed fetch_add on the rare growth path costs less than the
-  // loop it replaces, so the hot path is not merely unharmed but shorter, and
-  // stagingBytes is now exact rather than exact-while-quiescent.
+  // Running sum of InputSlot::stagingCapacity, maintained alongside it in
+  // ImportOrStageInput. Stats() reads THIS rather than iterating inputSlots,
+  // which would be a data race: the vector reallocates on resize() and its
+  // elements are written on every slot regrowth, both from the model's thread,
+  // while a monitoring poll reads from another. One relaxed fetch_add on the
+  // rare growth path keeps stagingBytes exact at all times.
   std::atomic<uint64_t> stagingBytesTotal{0};
 
-  // Output views retained by InvokeViews() until ReleaseOutputs(). Invoke()
-  // and InvokeViews() both clear this first (stale-batch guard), so a caller
-  // that forgets ReleaseOutputs leaks nothing and double-release is impossible.
+  // Output views retained by InvokeViews() until ReleaseOutputs(). Every
+  // invoke entry point clears this first (stale-batch guard), so a caller that
+  // forgets ReleaseOutputs leaks nothing and double-release is impossible.
   std::vector<BufferViewPtr> pendingOutputs;
+
+  // Reusable call state (pre-allocated input/output iree_vm_list_t), reset via
+  // iree_runtime_call_reset on every call exit (normal or throw) so no input
+  // or output buffer views ever linger between calls.
+  CallGuard call;
+
+  // Non-owning scratch buffers used strictly during InvokeBorrowed()'s
+  // synchronous callback; cleared before call is reset. Retains capacity
+  // across calls so steady-state InvokeBorrowed() does zero heap allocations.
+  std::vector<iree_hal_buffer_view_t*> borrowedOutputPtrs;
+  std::vector<OutputView> outputViewsScratch;
 };
 
 IreeRuntime::IreeRuntime(std::unique_ptr<RuntimeState> state)
@@ -255,14 +303,15 @@ std::unique_ptr<IreeRuntime> IreeRuntime::Load(
       iree_make_const_byte_span(state->vmfb.data(), state->vmfb.size()),
       iree_allocator_null()));
 
-  // Fail fast at load time if the entry point does not exist, rather than at
-  // first Invoke. Cheap, and it makes the wrong-entry-point error path testable
-  // without a successful load first.
-  iree_vm_function_t function;
+  // Resolve the entry point once at load time (failing fast if missing) and
+  // initialize the reusable call state (pre-allocating input/output VM lists).
   IREE_CHECK_OR_THROW(iree_runtime_session_lookup_function(
       state->session.get(),
       iree_make_string_view(state->entryPoint.data(), state->entryPoint.size()),
-      &function));
+      &state->entryFunction));
+  IREE_CHECK_OR_THROW(iree_runtime_call_initialize(
+      state->session.get(), state->entryFunction, state->call.get()));
+  state->call.mark_initialized();
 
   return std::make_unique<IreeRuntime>(std::move(state));
 }
@@ -324,12 +373,33 @@ namespace {
 // buffer came from a 32-bit wrap on the Java side). Checking here covers every
 // path the same way, ahead of any allocation.
 //
+// Static-shape fast path: when |input|'s shape and elementType match the last
+// validated call for this slot, reuse the cached required byte count instead of
+// repeating the per-dim overflow divisions. Cache is populated ONLY after full
+// validation succeeds, so an invalid shape never poisons recovery on a later
+// valid call.
+//
 // The arithmetic is overflow-checked by division rather than with
 // __builtin_mul_overflow, which MSVC lacks. A negative dimension is rejected
 // before it can become a huge unsigned one inside IREE. Element types with a
 // zero bit count (opaque, or an unknown tag) give a minimum of zero and are
 // left to IREE's own type check.
-void RequireInputCoversShape(const InputDesc& input, size_t input_index) {
+void RequireInputCoversShape(const InputView& input, size_t input_index,
+                             InputSlot& slot) {
+  if (slot.hasValidatedShape &&
+      slot.validatedElementType == input.elementType &&
+      slot.validatedShape.size() == input.shape.size() &&
+      std::equal(slot.validatedShape.begin(), slot.validatedShape.end(),
+                 input.shape.begin())) {
+    if (static_cast<uint64_t>(input.nbytes) < slot.validatedRequiredBytes) {
+      throw std::runtime_error("input " + std::to_string(input_index) +
+                               " buffer holds " + std::to_string(input.nbytes) +
+                               " bytes but its shape needs " +
+                               std::to_string(slot.validatedRequiredBytes));
+    }
+    return;
+  }
+
   constexpr uint64_t kMax = UINT64_MAX;
   uint64_t bits = iree_hal_element_bit_count(
       static_cast<iree_hal_element_type_t>(input.elementType));
@@ -352,192 +422,272 @@ void RequireInputCoversShape(const InputDesc& input, size_t input_index) {
                              std::to_string(input.nbytes) + " bytes but its shape needs " +
                              std::to_string(required));
   }
+
+  slot.validatedShape.assign(input.shape.begin(), input.shape.end());
+  slot.validatedElementType = input.elementType;
+  slot.validatedRequiredBytes = required;
+  slot.hasValidatedShape = true;
 }
 
-// Attempts a zero-copy import of host memory; falls back to a staged copy when
-// the allocator's preconditions (memory type / usage / alignment) are unmet.
-// Returns the buffer view and reports which path was taken. `input_index` is
-// the input's position in the call: the cached staging modes key their
-// grow-only buffers by it (see the kCached* branch).
-BufferViewPtr ImportOrCopy(iree_hal_device_t* device,
-                           iree_hal_allocator_t* allocator,
-                           const InputDesc& input, size_t input_index,
-                           RuntimeState& state,
-                           IreeRuntime::ImportOutcome* out_outcome) {
-  std::vector<iree_hal_dim_t> shape(input.shape.begin(), input.shape.end());
+// Ensures the reusable iree_runtime_call_t (and optional borrowed output ptr
+// scratch) is always reset when leaving an invoke scope, including on throws,
+// so no borrowed input buffers or output views ever linger between calls.
+class CallResetGuard {
+ public:
+  explicit CallResetGuard(
+      iree_runtime_call_t* call,
+      std::vector<iree_hal_buffer_view_t*>* borrowed_outputs = nullptr)
+      : call_(call), borrowed_outputs_(borrowed_outputs) {}
+  ~CallResetGuard() {
+    if (borrowed_outputs_ != nullptr) {
+      borrowed_outputs_->clear();
+    }
+    iree_runtime_call_reset(call_);
+  }
+  CallResetGuard(const CallResetGuard&) = delete;
+  CallResetGuard& operator=(const CallResetGuard&) = delete;
+
+ private:
+  iree_runtime_call_t* call_;
+  std::vector<iree_hal_buffer_view_t*>* borrowed_outputs_;
+};
+
+// Batches per-input import outcome increments into at most two relaxed atomic
+// fetch_adds per invoke, while still flushing partial counts if a later input
+// throws inside the preparation loop.
+class ImportCounterFlusher {
+ public:
+  explicit ImportCounterFlusher(RuntimeState& state) : state_(state) {}
+  ~ImportCounterFlusher() { Flush(); }
+
+  void record(IreeRuntime::ImportOutcome outcome) {
+    if (outcome == IreeRuntime::ImportOutcome::kWrapped) {
+      ++wrapped_;
+    } else {
+      ++staged_;
+    }
+  }
+
+  void Flush() {
+    if (wrapped_ != 0) {
+      state_.wrappedImports.fetch_add(wrapped_, std::memory_order_relaxed);
+      wrapped_ = 0;
+    }
+    if (staged_ != 0) {
+      state_.stagedImports.fetch_add(staged_, std::memory_order_relaxed);
+      staged_ = 0;
+    }
+  }
+
+ private:
+  RuntimeState& state_;
+  uint64_t wrapped_ = 0;
+  uint64_t staged_ = 0;
+};
+
+// Attempts a zero-copy import of host memory and pushes the resulting buffer
+// view directly into |call|; falls back to a staged copy when alignment or
+// allocator preconditions are unmet. `call->inputs` retains the pushed view
+// until CallResetGuard resets the call.
+void ImportOrStageInput(iree_hal_device_t* device,
+                        iree_hal_allocator_t* allocator,
+                        iree_runtime_call_t* call, const InputView& input,
+                        InputSlot& slot, RuntimeState& state,
+                        IreeRuntime::ImportOutcome* out_outcome) {
+  // RequireInputCoversShape has already rejected negative dims; combined with
+  // static_assert(sizeof(iree_hal_dim_t) == sizeof(int64_t)), we can pass the
+  // shape span directly without allocating a temporary vector.
+  const iree_hal_dim_t* shape_dims =
+      input.shape.empty()
+          ? nullptr
+          : reinterpret_cast<const iree_hal_dim_t*>(input.shape.data());
+  const iree_host_size_t shape_rank = input.shape.size();
 
   iree_hal_buffer_params_t params = {};
   params.type = IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL | IREE_HAL_MEMORY_TYPE_HOST_VISIBLE;
   params.usage = IREE_HAL_BUFFER_USAGE_DEFAULT | IREE_HAL_BUFFER_USAGE_MAPPING;
   params.access = IREE_HAL_MEMORY_ACCESS_ALL;
 
-  // 1. Try the import. IREE's own precondition check inside
-  //    iree_hal_allocator_import_buffer is what actually enforces alignment
-  //    (IREE_HAL_HEAP_BUFFER_ALIGNMENT = 64, see aligned_alloc.h) — there is
-  //    no separate alignment check here. A caller buffer from AlignedAlloc
-  //    satisfies it and imports zero-copy; anything else (e.g. a JVM heap
-  //    array, which the JVM guarantees only 8-byte alignment for) fails this
-  //    call and falls through to the staged-copy path below. const_cast is
-  //    safe: params.access is read-only for our use and the buffer never
-  //    escapes Invoke.
-  iree_hal_external_buffer_t external = {};
-  external.type = IREE_HAL_EXTERNAL_BUFFER_TYPE_HOST_ALLOCATION;
-  external.flags = IREE_HAL_EXTERNAL_BUFFER_FLAG_NONE;
-  external.size = static_cast<iree_device_size_t>(input.nbytes);
-  external.handle.host_allocation.ptr = const_cast<void*>(input.data);
+  // 1. Fast alignment pre-check before calling iree_hal_allocator_import_buffer.
+  //    IREE's heap allocator unconditionally rejects pointers below
+  //    IREE_HAL_HEAP_BUFFER_ALIGNMENT (64, buffer_heap.c:183) by heap-allocating
+  //    an iree_status_t error payload. Skipping the doomed call on misaligned
+  //    pointers (the common case for default JDK direct ByteBuffers) avoids one
+  //    heap status alloc/free per unaligned input per call, with identical
+  //    kStaged semantics. Aligned pointers still go through import_buffer and
+  //    fall back cleanly if the allocator ever refuses for another reason.
+  const bool is_aligned =
+      (reinterpret_cast<uintptr_t>(input.data) & (kBufferAlignment - 1)) == 0;
+  if (is_aligned) {
+    iree_hal_external_buffer_t external = {};
+    external.type = IREE_HAL_EXTERNAL_BUFFER_TYPE_HOST_ALLOCATION;
+    external.flags = IREE_HAL_EXTERNAL_BUFFER_FLAG_NONE;
+    external.size = static_cast<iree_device_size_t>(input.nbytes);
+    external.handle.host_allocation.ptr = const_cast<void*>(input.data);
 
-  iree_hal_buffer_t* imported = nullptr;
-  iree_status_t import_status = iree_hal_allocator_import_buffer(
-      allocator, params, &external,
-      iree_hal_buffer_release_callback_null(), &imported);
+    iree_hal_buffer_t* imported = nullptr;
+    iree_status_t import_status = iree_hal_allocator_import_buffer(
+        allocator, params, &external,
+        iree_hal_buffer_release_callback_null(), &imported);
 
-  if (iree_status_is_ok(import_status)) {
-    iree_status_ignore(import_status);
-    iree_hal_buffer_view_t* view = nullptr;
-    iree_status_t view_status = iree_hal_buffer_view_create(
-        imported, shape.size(), shape.data(),
-        static_cast<iree_hal_element_type_t>(input.elementType),
-        IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(), &view);
-    // The view retains the buffer; drop our own reference either way.
-    iree_hal_buffer_release(imported);
-    IREE_CHECK_OR_THROW(view_status);
-    *out_outcome = IreeRuntime::ImportOutcome::kWrapped;
-    return BufferViewPtr(view);
+    if (iree_status_is_ok(import_status)) {
+      iree_status_ignore(import_status);
+      iree_hal_buffer_view_t* raw_view = nullptr;
+      iree_status_t view_status = iree_hal_buffer_view_create(
+          imported, shape_rank, shape_dims,
+          static_cast<iree_hal_element_type_t>(input.elementType),
+          IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(),
+          &raw_view);
+      // The view retains the buffer; drop our own reference either way.
+      iree_hal_buffer_release(imported);
+      IREE_CHECK_OR_THROW(view_status);
+      BufferViewPtr view(raw_view);
+      IREE_CHECK_OR_THROW(
+          iree_runtime_call_inputs_push_back_buffer_view(call, view.get()));
+      *out_outcome = IreeRuntime::ImportOutcome::kWrapped;
+      return;
+    }
+
+    // Import refused: consume the status so its heap payload cannot leak.
+    iree_status_free(import_status);
   }
 
-  // 2. Import refused. Consume the status — this is exactly the path where a
-  //    dropped iree_status_t would leak — and stage a copy instead.
-  iree_status_free(import_status);
-
-  iree_hal_buffer_view_t* view = nullptr;
+  // 2. Staged copy fallback.
   if (state.stagingMode == IreeRuntime::StagingMode::kAllocatePerCall) {
-    // One fresh HAL buffer per staged input per call (allocate + transfer +
-    // view create — the "3-35x a bare memcpy" cost).
+    iree_hal_buffer_view_t* raw_view = nullptr;
     IREE_CHECK_OR_THROW(iree_hal_buffer_view_allocate_buffer_copy(
-        device, allocator, shape.size(), shape.data(),
+        device, allocator, shape_rank, shape_dims,
         static_cast<iree_hal_element_type_t>(input.elementType),
         IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, params,
-        iree_make_const_byte_span(input.data, input.nbytes), &view));
+        iree_make_const_byte_span(input.data, input.nbytes), &raw_view));
+    BufferViewPtr view(raw_view);
+    IREE_CHECK_OR_THROW(
+        iree_runtime_call_inputs_push_back_buffer_view(call, view.get()));
   } else {
-    // Cached staging: one grow-only buffer per input SLOT, reused across
-    // calls, so the allocation is amortized away. Per-slot (not a single
-    // shared buffer) is load-bearing: a call with several staged inputs must
-    // not clobber an earlier input's view — slot i is only written after the
-    // views for slots [0, i) are already pushed into the call. Between calls
-    // no views from the previous call survive (synchronous invoke; released
-    // when RunCall's input_views destructs), so rewriting a slot is safe.
-    // Allocated with the same params allocate_buffer_copy uses internally
-    // (DEVICE_LOCAL | HOST_VISIBLE, DEFAULT | MAPPING), so both paths give the
-    // kernel the same visibility and only the allocation is amortized.
-    if (state.cachedStaging.size() <= input_index) {
-      state.cachedStaging.resize(input_index + 1);
-      state.cachedStagingSizes.resize(input_index + 1, 0);
-    }
-    auto& cached = state.cachedStaging[input_index];
-    auto& cachedSize = state.cachedStagingSizes[input_index];
-    if (cached == nullptr || cachedSize < input.nbytes) {
-      // Retire the outgoing buffer and its contribution to the running sum together,
-      // BEFORE attempting the new allocation. IREE_CHECK_OR_THROW below can
-      // leave this slot empty, and dropping the contribution first means the
-      // sum then reports what is actually allocated (nothing for this slot)
-      // rather than a buffer that has already been freed. It also keeps the
-      // subtraction from ever underflowing: whenever cachedSize is non-zero the
-      // sum includes it. Relaxed on both, like the import counters — a
-      // standalone cumulative figure with no ordering constraint against the
-      // reader.
-      cached.reset();
-      state.stagingBytesTotal.fetch_sub(static_cast<uint64_t>(cachedSize),
-                                        std::memory_order_relaxed);
-      cachedSize = 0;
+    // Cached staging: one grow-only buffer + cached buffer view per input SLOT,
+    // reused across calls. Per-slot (not a single shared buffer) is
+    // load-bearing so earlier inputs in the same call are never clobbered.
+    if (slot.stagingBuffer == nullptr || slot.stagingCapacity < input.nbytes) {
+      // Release the cached view BEFORE retiring the outgoing buffer so the old
+      // view never keeps the old buffer alive or points past a failed growth.
+      slot.cachedStagingView.reset();
+      slot.viewShape.clear();
+      slot.viewElementType = 0;
+
+      // Retire the outgoing buffer and its contribution to the running sum
+      // together, BEFORE attempting the new allocation. IREE_CHECK_OR_THROW
+      // below can leave this slot empty, and dropping the contribution first
+      // keeps stagingBytesTotal exact and prevents subtraction underflow.
+      slot.stagingBuffer.reset();
+      state.stagingBytesTotal.fetch_sub(
+          static_cast<uint64_t>(slot.stagingCapacity),
+          std::memory_order_relaxed);
+      slot.stagingCapacity = 0;
+
       iree_hal_buffer_t* raw_buffer = nullptr;
       IREE_CHECK_OR_THROW(iree_hal_allocator_allocate_buffer(
           allocator, params, static_cast<iree_device_size_t>(input.nbytes),
           &raw_buffer));
-      cached.reset(raw_buffer);
-      cachedSize = static_cast<iree_device_size_t>(input.nbytes);
-      state.stagingBytesTotal.fetch_add(static_cast<uint64_t>(cachedSize),
-                                        std::memory_order_relaxed);
+      slot.stagingBuffer.reset(raw_buffer);
+      slot.stagingCapacity = static_cast<iree_device_size_t>(input.nbytes);
+      state.stagingBytesTotal.fetch_add(
+          static_cast<uint64_t>(slot.stagingCapacity),
+          std::memory_order_relaxed);
     }
+
     if (state.stagingMode == IreeRuntime::StagingMode::kCachedMapWrite) {
       IREE_CHECK_OR_THROW(iree_hal_buffer_map_write(
-          cached.get(), 0, input.data,
+          slot.stagingBuffer.get(), 0, input.data,
           static_cast<iree_device_size_t>(input.nbytes)));
     } else {
       IREE_CHECK_OR_THROW(iree_hal_device_transfer_h2d(
-          device, input.data, cached.get(), 0,
+          device, input.data, slot.stagingBuffer.get(), 0,
           static_cast<iree_device_size_t>(input.nbytes),
           IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout()));
     }
-    IREE_CHECK_OR_THROW(iree_hal_buffer_view_create(
-        cached.get(), shape.size(), shape.data(),
-        static_cast<iree_hal_element_type_t>(input.elementType),
-        IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(),
-        &view));
+
+    // Reuse the immutable buffer view whenever the backing staging buffer did
+    // not reallocate and shape + element type are unchanged.
+    const bool view_matches =
+        slot.cachedStagingView != nullptr &&
+        slot.viewElementType == input.elementType &&
+        slot.viewShape.size() == input.shape.size() &&
+        std::equal(slot.viewShape.begin(), slot.viewShape.end(),
+                   input.shape.begin());
+    if (!view_matches) {
+      slot.cachedStagingView.reset();
+      slot.viewShape.clear();
+      slot.viewElementType = 0;
+      iree_hal_buffer_view_t* raw_view = nullptr;
+      IREE_CHECK_OR_THROW(iree_hal_buffer_view_create(
+          slot.stagingBuffer.get(), shape_rank, shape_dims,
+          static_cast<iree_hal_element_type_t>(input.elementType),
+          IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(),
+          &raw_view));
+      slot.cachedStagingView.reset(raw_view);
+      slot.viewShape.assign(input.shape.begin(), input.shape.end());
+      slot.viewElementType = input.elementType;
+    }
+
+    IREE_CHECK_OR_THROW(iree_runtime_call_inputs_push_back_buffer_view(
+        call, slot.cachedStagingView.get()));
   }
   *out_outcome = IreeRuntime::ImportOutcome::kStaged;
-  return BufferViewPtr(view);
 }
 
-// Runs the full call: pushes each input through ImportOrCopy, invokes, pops
-// every output view. The views retain the HAL buffers independently of the
-// call, so the caller may materialize them after the call is torn down.
-std::vector<BufferViewPtr> RunCall(RuntimeState& state,
-                                   std::span<const InputDesc> inputs) {
+// Validates all inputs, prepares them into state.call, invokes synchronously,
+// and immediately clears state.call's inputs list so borrowed host buffers are
+// released as soon as execution completes. Caller MUST hold a CallResetGuard
+// over state.call to release outputs on scope exit.
+void RunCallInPlace(RuntimeState& state, std::span<const InputView> inputs) {
+  if (state.inputSlots.size() < inputs.size()) {
+    state.inputSlots.resize(inputs.size());
+  }
   // All inputs up front, so a rejected one costs no IREE call or staging work.
-  for (size_t i = 0; i < inputs.size(); ++i) RequireInputCoversShape(inputs[i], i);
-
-  CallGuard call;
-  IREE_CHECK_OR_THROW(iree_runtime_call_initialize_by_name(
-      state.session.get(),
-      iree_make_string_view(state.entryPoint.data(), state.entryPoint.size()),
-      call.get()));
-  call.mark_initialized();
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    RequireInputCoversShape(inputs[i], i, state.inputSlots[i]);
+  }
 
   iree_hal_allocator_t* allocator =
       iree_runtime_session_device_allocator(state.session.get());
 
-  // Every input view is owned here and released when this vector goes out of
-  // scope — including on the throw paths below.
-  std::vector<BufferViewPtr> input_views;
-  input_views.reserve(inputs.size());
   state.lastImportOutcomes.assign(inputs.size(), IreeRuntime::ImportOutcome::kStaged);
 
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    auto view = ImportOrCopy(state.device.get(), allocator, inputs[i], i, state,
-                             &state.lastImportOutcomes[i]);
-    // Count the outcome ImportOrCopy just recorded rather than re-deriving it.
-    if (state.lastImportOutcomes[i] == IreeRuntime::ImportOutcome::kWrapped) {
-      state.wrappedImports.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      state.stagedImports.fetch_add(1, std::memory_order_relaxed);
+  {
+    ImportCounterFlusher counter_flusher(state);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      ImportOrStageInput(state.device.get(), allocator, state.call.get(),
+                         inputs[i], state.inputSlots[i], state,
+                         &state.lastImportOutcomes[i]);
+      counter_flusher.record(state.lastImportOutcomes[i]);
     }
-    IREE_CHECK_OR_THROW(iree_runtime_call_inputs_push_back_buffer_view(
-        call.get(), view.get()));
-    input_views.push_back(std::move(view));
   }
 
-  IREE_CHECK_OR_THROW(iree_runtime_call_invoke(call.get(), /*flags=*/0));
+  IREE_CHECK_OR_THROW(iree_runtime_call_invoke(state.call.get(), /*flags=*/0));
 
-  // Pop every output view. Nothing IREE-side may outlive the caller's
-  // materialization/release (see InvokeViews); the views retain the buffers,
-  // so popping before reading is safe.
-  std::vector<BufferViewPtr> outputs;
-  for (;;) {
-    iree_hal_buffer_view_t* raw_view = nullptr;
-    iree_status_t status = iree_runtime_call_outputs_pop_front_buffer_view(
-        call.get(), &raw_view);
-    if (!iree_status_is_ok(status)) {
-      // Exhausted the output list: consume the status and stop.
-      iree_status_free(status);
-      break;
-    }
-    iree_status_ignore(status);
-    outputs.emplace_back(raw_view);
+  // Drop every input buffer-view ref immediately upon completion so no
+  // imported host buffer outlives execution even during output materialization.
+  IREE_CHECK_OR_THROW(
+      iree_vm_list_resize(iree_runtime_call_inputs(state.call.get()), 0));
+}
+
+// Adapts owning InputDescs into non-owning InputViews without heap allocation
+// for models with <= 64 inputs.
+template <typename Fn>
+decltype(auto) WithInputViews(std::span<const InputDesc> descs, Fn&& fn) {
+  constexpr size_t kStackInputs = 64;
+  std::array<InputView, kStackInputs> stack_views;
+  std::vector<InputView> heap_views;
+  InputView* views = stack_views.data();
+  if (descs.size() > kStackInputs) {
+    heap_views.resize(descs.size());
+    views = heap_views.data();
   }
-
-  return outputs;
-  // input_views destructs here: every imported/staged buffer released before
-  // return, so no imported input can outlive the caller's pinned region.
+  for (size_t i = 0; i < descs.size(); ++i) {
+    views[i] = InputView{descs[i].data, descs[i].nbytes, descs[i].shape,
+                         descs[i].elementType};
+  }
+  return fn(std::span<const InputView>(views, descs.size()));
 }
 
 }  // namespace
@@ -546,66 +696,134 @@ std::vector<OutputBuffer> IreeRuntime::Invoke(std::span<const InputDesc> inputs)
   // Stale-batch guard: a prior InvokeViews without ReleaseOutputs cannot leak
   // or double-release — the next call clears the pending views first.
   state_->pendingOutputs.clear();
-  auto views = RunCall(*state_, inputs);
 
-  // Copy out. The owning Invoke materializes every output before returning —
-  // nothing IREE-side outlives the caller's owning buffers.
-  std::vector<OutputBuffer> outputs;
-  for (auto& view : views) {
-    OutputBuffer out;
-    out.elementType =
-        static_cast<int32_t>(iree_hal_buffer_view_element_type(view.get()));
-    const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(view.get());
-    out.shape.reserve(rank);
-    for (iree_host_size_t d = 0; d < rank; ++d) {
-      out.shape.push_back(
-          static_cast<int64_t>(iree_hal_buffer_view_shape_dim(view.get(), d)));
+  return WithInputViews(inputs, [&](std::span<const InputView> input_views) {
+    CallResetGuard reset_guard(state_->call.get());
+    RunCallInPlace(*state_, input_views);
+
+    iree_vm_list_t* outputs_list = iree_runtime_call_outputs(state_->call.get());
+    const iree_host_size_t output_count = iree_vm_list_size(outputs_list);
+
+    // Copy out. The owning Invoke materializes every output before returning —
+    // nothing IREE-side outlives the caller's owning buffers.
+    std::vector<OutputBuffer> outputs;
+    outputs.reserve(output_count);
+    for (iree_host_size_t i = 0; i < output_count; ++i) {
+      iree_hal_buffer_view_t* view =
+          iree_vm_list_get_buffer_view_assign(outputs_list, i);
+      if (view == nullptr) {
+        throw std::runtime_error("output " + std::to_string(i) +
+                                 " is not a HAL buffer view");
+      }
+      OutputBuffer out;
+      out.elementType =
+          static_cast<int32_t>(iree_hal_buffer_view_element_type(view));
+      const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(view);
+      const iree_hal_dim_t* dims = iree_hal_buffer_view_shape_dims(view);
+      out.shape.assign(dims, dims + rank);
+
+      const iree_device_size_t nbytes = iree_hal_buffer_view_byte_length(view);
+      out.data.resize(static_cast<size_t>(nbytes));
+      // CPU host memory is coherent, so this is a straight copy. A non-CPU
+      // backend would need an invalidate-range before reading.
+      IREE_CHECK_OR_THROW(iree_hal_buffer_map_read(
+          iree_hal_buffer_view_buffer(view), 0, out.data.data(), nbytes));
+
+      outputs.push_back(std::move(out));
     }
 
-    const iree_device_size_t nbytes = iree_hal_buffer_view_byte_length(view.get());
-    out.data.resize(static_cast<size_t>(nbytes));
-    // CPU host memory is coherent, so this is a straight copy. A non-CPU
-    // backend would need an invalidate-range before reading.
-    IREE_CHECK_OR_THROW(iree_hal_buffer_map_read(
-        iree_hal_buffer_view_buffer(view.get()), 0, out.data.data(), nbytes));
-
-    outputs.push_back(std::move(out));
-  }
-
-  return outputs;
+    return outputs;
+  });
 }
 
 std::vector<OutputLayout> IreeRuntime::InvokeViews(std::span<const InputDesc> inputs) {
   state_->pendingOutputs.clear();  // stale-batch guard, same as Invoke
-  state_->pendingOutputs = RunCall(*state_, inputs);
 
-  std::vector<OutputLayout> layouts;
-  layouts.reserve(state_->pendingOutputs.size());
-  for (const auto& view : state_->pendingOutputs) {
-    OutputLayout layout;
-    layout.elementType =
-        static_cast<int32_t>(iree_hal_buffer_view_element_type(view.get()));
-    const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(view.get());
-    layout.shape.reserve(rank);
-    for (iree_host_size_t d = 0; d < rank; ++d) {
-      layout.shape.push_back(
-          static_cast<int64_t>(iree_hal_buffer_view_shape_dim(view.get(), d)));
+  return WithInputViews(inputs, [&](std::span<const InputView> input_views) {
+    CallResetGuard reset_guard(state_->call.get());
+    RunCallInPlace(*state_, input_views);
+
+    iree_vm_list_t* outputs_list = iree_runtime_call_outputs(state_->call.get());
+    const iree_host_size_t output_count = iree_vm_list_size(outputs_list);
+
+    state_->pendingOutputs.reserve(output_count);
+    std::vector<OutputLayout> layouts;
+    layouts.reserve(output_count);
+    for (iree_host_size_t i = 0; i < output_count; ++i) {
+      iree_hal_buffer_view_t* retained =
+          iree_vm_list_get_buffer_view_retain(outputs_list, i);
+      if (retained == nullptr) {
+        state_->pendingOutputs.clear();
+        throw std::runtime_error("output " + std::to_string(i) +
+                                 " is not a HAL buffer view");
+      }
+      state_->pendingOutputs.emplace_back(retained);
+
+      OutputLayout layout;
+      layout.elementType =
+          static_cast<int32_t>(iree_hal_buffer_view_element_type(retained));
+      const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(retained);
+      const iree_hal_dim_t* dims = iree_hal_buffer_view_shape_dims(retained);
+      layout.shape.assign(dims, dims + rank);
+      layout.nbytes =
+          static_cast<uint64_t>(iree_hal_buffer_view_byte_length(retained));
+      layouts.push_back(std::move(layout));
     }
-    layout.nbytes =
-        static_cast<uint64_t>(iree_hal_buffer_view_byte_length(view.get()));
-    layouts.push_back(std::move(layout));
+    return layouts;
+  });
+}
+
+void IreeRuntime::InvokeBorrowed(std::span<const InputView> inputs,
+                                 OutputCallback callback, void* user_data) {
+  state_->pendingOutputs.clear();  // stale-batch guard
+  CallResetGuard reset_guard(state_->call.get(), &state_->borrowedOutputPtrs);
+  RunCallInPlace(*state_, inputs);
+
+  iree_vm_list_t* outputs_list = iree_runtime_call_outputs(state_->call.get());
+  const iree_host_size_t output_count = iree_vm_list_size(outputs_list);
+
+  state_->borrowedOutputPtrs.clear();
+  state_->borrowedOutputPtrs.reserve(output_count);
+  state_->outputViewsScratch.clear();
+  state_->outputViewsScratch.reserve(output_count);
+
+  for (iree_host_size_t i = 0; i < output_count; ++i) {
+    iree_hal_buffer_view_t* view =
+        iree_vm_list_get_buffer_view_assign(outputs_list, i);
+    if (view == nullptr) {
+      throw std::runtime_error("output " + std::to_string(i) +
+                               " is not a HAL buffer view");
+    }
+    state_->borrowedOutputPtrs.push_back(view);
+    const iree_host_size_t rank = iree_hal_buffer_view_shape_rank(view);
+    const iree_hal_dim_t* dims = iree_hal_buffer_view_shape_dims(view);
+    state_->outputViewsScratch.push_back(OutputView{
+        std::span<const int64_t>(
+            rank == 0 ? nullptr : reinterpret_cast<const int64_t*>(dims), rank),
+        static_cast<int32_t>(iree_hal_buffer_view_element_type(view)),
+        static_cast<uint64_t>(iree_hal_buffer_view_byte_length(view)),
+    });
   }
-  return layouts;
+
+  callback(state_->outputViewsScratch, user_data);
 }
 
 void IreeRuntime::ReadOutput(size_t index, void* dst) {
-  if (index >= state_->pendingOutputs.size()) {
-    throw std::out_of_range("output index out of range");
+  iree_hal_buffer_view_t* view = nullptr;
+  if (!state_->borrowedOutputPtrs.empty()) {
+    if (index >= state_->borrowedOutputPtrs.size()) {
+      throw std::out_of_range("output index out of range");
+    }
+    view = state_->borrowedOutputPtrs[index];
+  } else {
+    if (index >= state_->pendingOutputs.size()) {
+      throw std::out_of_range("output index out of range");
+    }
+    view = state_->pendingOutputs[index].get();
   }
-  auto& view = state_->pendingOutputs[index];
-  const iree_device_size_t nbytes = iree_hal_buffer_view_byte_length(view.get());
+  const iree_device_size_t nbytes = iree_hal_buffer_view_byte_length(view);
   IREE_CHECK_OR_THROW(iree_hal_buffer_map_read(
-      iree_hal_buffer_view_buffer(view.get()), 0, dst, nbytes));
+      iree_hal_buffer_view_buffer(view), 0, dst, nbytes));
 }
 
 void IreeRuntime::ReleaseOutputs() {

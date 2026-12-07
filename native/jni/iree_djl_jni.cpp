@@ -30,8 +30,9 @@
 using measly::iree::AlignedAlloc;
 using measly::iree::AlignedFree;
 using measly::iree::AlignedLiveCount;
-using measly::iree::InputDesc;
+using measly::iree::InputView;
 using measly::iree::IreeRuntime;
+using measly::iree::OutputView;
 using measly::iree::ParameterScope;
 
 // jlong is a JNI-spec-guaranteed 64-bit signed integer, not literally int64_t
@@ -42,9 +43,10 @@ static_assert(sizeof(jlong) == sizeof(int64_t), "jlong/int64_t size mismatch");
 
 namespace {
 
-// Stack small-buffer threshold for per-call JNI marshalling: covers almost all
+// Stack small-buffer thresholds for per-call JNI marshalling: cover almost all
 // real models without heap allocation, with automatic std::vector fallback.
 constexpr size_t kStackInputs = 64;
+constexpr size_t kStackDims = 256;
 
 jclass g_runtime_exception = nullptr;
 jclass g_tensor_class = nullptr;
@@ -394,20 +396,43 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     return nullptr;
   }
   const size_t n_inputs = static_cast<size_t>(count);
-  std::vector<InputDesc> inputs(n_inputs);
 
-  // Bulk-copy inputTypes via GetIntArrayRegion into a stack buffer (avoiding
-  // GetIntArrayElements's heap copy + release overhead under G1GC / -Xcheck:jni).
+  // Zero-alloc stack small-buffers for inputs, element types, and flattened
+  // shapes; fall back to heap std::vector only for unusually wide models.
+  std::array<InputView, kStackInputs> stack_inputs;
+  std::vector<InputView> heap_inputs;
+  InputView* inputs = stack_inputs.data();
+
   std::array<jint, kStackInputs> stack_types;
   std::vector<jint> heap_types;
   jint* types = stack_types.data();
+
+  std::array<size_t, kStackInputs> stack_offsets;
+  std::vector<size_t> heap_offsets;
+  size_t* shape_offsets = stack_offsets.data();
+
+  std::array<size_t, kStackInputs> stack_ranks;
+  std::vector<size_t> heap_ranks;
+  size_t* shape_ranks = stack_ranks.data();
+
   if (n_inputs > kStackInputs) {
+    heap_inputs.resize(n_inputs);
+    inputs = heap_inputs.data();
     heap_types.resize(n_inputs);
     types = heap_types.data();
+    heap_offsets.resize(n_inputs);
+    shape_offsets = heap_offsets.data();
+    heap_ranks.resize(n_inputs);
+    shape_ranks = heap_ranks.data();
   }
   if (count > 0) {
     env->GetIntArrayRegion(inputTypes, 0, count, types);
   }
+
+  std::array<int64_t, kStackDims> stack_dims;
+  std::vector<int64_t> heap_dims;
+  bool using_heap_dims = false;
+  size_t total_dims = 0;
 
   for (jsize i = 0; i < count; ++i) {
     jobject buffer = env->GetObjectArrayElement(inputBuffers, i);
@@ -430,17 +455,41 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
       return nullptr;
     }
     const jsize rank = env->GetArrayLength(shapeArray);
-    auto& shape = inputs[static_cast<size_t>(i)].shape;
-    shape.resize(static_cast<size_t>(rank));
+    const size_t rank_sz = static_cast<size_t>(rank);
+    const size_t idx = static_cast<size_t>(i);
+    shape_offsets[idx] = total_dims;
+    shape_ranks[idx] = rank_sz;
+
     if (rank > 0) {
+      int64_t* dst_dims = nullptr;
+      if (!using_heap_dims && total_dims + rank_sz <= kStackDims) {
+        dst_dims = stack_dims.data() + total_dims;
+      } else {
+        if (!using_heap_dims) {
+          heap_dims.assign(stack_dims.begin(), stack_dims.begin() + total_dims);
+          using_heap_dims = true;
+        }
+        heap_dims.resize(total_dims + rank_sz);
+        dst_dims = heap_dims.data() + total_dims;
+      }
       env->GetLongArrayRegion(shapeArray, 0, rank,
-                              reinterpret_cast<jlong*>(shape.data()));
+                              reinterpret_cast<jlong*>(dst_dims));
+      total_dims += rank_sz;
     }
     env->DeleteLocalRef(shapeArray);
 
-    inputs[static_cast<size_t>(i)].data = address;
-    inputs[static_cast<size_t>(i)].nbytes = static_cast<size_t>(capacity);
-    inputs[static_cast<size_t>(i)].elementType = static_cast<int32_t>(types[i]);
+    inputs[idx].data = address;
+    inputs[idx].nbytes = static_cast<size_t>(capacity);
+    inputs[idx].elementType = static_cast<int32_t>(types[idx]);
+  }
+
+  // Bind shape spans AFTER the loop so any heap_dims growth cannot invalidate
+  // an earlier span.
+  const int64_t* dims_base = using_heap_dims ? heap_dims.data() : stack_dims.data();
+  for (size_t i = 0; i < n_inputs; ++i) {
+    inputs[i].shape = std::span<const int64_t>(
+        shape_ranks[i] == 0 ? nullptr : dims_base + shape_offsets[i],
+        shape_ranks[i]);
   }
 
   // Use JNI_OnLoad-cached classes and method IDs (zero per-call FindClass /
@@ -456,98 +505,81 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     return nullptr;
   }
 
-  std::vector<measly::iree::OutputLayout> layouts;
+  // InvokeBorrowed keeps the output buffer views alive strictly across the
+  // synchronous callback and releases every input/output view automatically on
+  // return or unwind — no OutputLayout heap allocations and no manual
+  // ReleaseOutputs() sites to keep in sync.
+  jobjectArray result = nullptr;
   try {
-    layouts = runtime->InvokeViews(inputs);
-  } catch (const std::exception& e) {
-    ThrowJava(env, e.what());
-    return nullptr;
-  }
+    runtime->InvokeBorrowed(
+        std::span<const InputView>(inputs, n_inputs),
+        [&](std::span<const OutputView> outputs) {
+          result = env->NewObjectArray(static_cast<jsize>(outputs.size()),
+                                       tensor_class, nullptr);
+          if (result == nullptr) {
+            return;  // OOM pending; propagates on return.
+          }
 
-  // From here to the end of the function the output views are live. Every
-  // return below releases them: tensor_class, ctor, bb and allocate are
-  // already in hand (see the hoist above), so nothing between here and
-  // ReleaseOutputs() can bail out without going through a release site.
-  try {
-    jobjectArray result =
-        env->NewObjectArray(static_cast<jsize>(layouts.size()), tensor_class, nullptr);
-    if (result == nullptr) {
-      // OOM pending; it propagates on its own once we return. Release the
-      // output views so the runtime is not left holding mapped buffers.
-      runtime->ReleaseOutputs();
-      return nullptr;
-    }
+          for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto& out = outputs[i];
+            // allocateDirect takes an int: an output at or above 2 GiB would
+            // be silently truncated (jint) and then map_read into a short
+            // buffer — a heap write overflow. Reject it instead.
+            if (measly::iree::exceedsJniArrayLimit(out.nbytes)) {
+              ThrowJava(env, "IREE output exceeds the 2GB JNI direct-buffer limit");
+              result = nullptr;
+              return;
+            }
+            // Direct buffer the JVM owns; the facade map_reads straight into
+            // it, so this is the output path's ONLY copy.
+            jobject owned = env->CallStaticObjectMethod(
+                bb, allocate, static_cast<jint>(out.nbytes));
+            if (owned == nullptr || env->ExceptionCheck()) {
+              result = nullptr;
+              return;
+            }
+            void* dst = env->GetDirectBufferAddress(owned);
+            if (dst == nullptr) {
+              env->DeleteLocalRef(owned);
+              ThrowJava(env, "output direct buffer has no address");
+              result = nullptr;
+              return;
+            }
+            runtime->ReadOutput(i, dst);
 
-    for (size_t i = 0; i < layouts.size(); ++i) {
-      const auto& layout = layouts[i];
-      // allocateDirect takes an int: an output at or above 2 GiB would be
-      // silently truncated (jint) and then map_read into a short buffer —
-      // a heap write overflow. Reject it instead.
-      if (measly::iree::exceedsJniArrayLimit(layout.nbytes)) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "IREE output exceeds the 2GB JNI direct-buffer limit");
-        return nullptr;
-      }
-      // Direct buffer the JVM owns; the facade map_reads straight into it, so
-      // this is the output path's ONLY copy — no intermediate owning vector,
-      // no second JNI memcpy. Nothing IREE-side outlives
-      // ReleaseOutputs() below; execution is synchronous, so the map_read
-      // completes before the views are released.
-      jobject owned = env->CallStaticObjectMethod(
-          bb, allocate, static_cast<jint>(layout.nbytes));
-      if (owned == nullptr || env->ExceptionCheck()) {
-        // allocateDirect failed (e.g. OutOfMemoryError). A pending exception
-        // will propagate to Java on its own once we return; calling
-        // GetDirectBufferAddress/map_read on a null result with an exception
-        // pending is undefined behavior, so bail out cleanly without also
-        // throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      void* dst = env->GetDirectBufferAddress(owned);
-      if (dst == nullptr) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "output direct buffer has no address");
-        return nullptr;
-      }
-      runtime->ReadOutput(i, dst);
+            if (measly::iree::exceedsJniArrayLimit(out.shape.size())) {
+              env->DeleteLocalRef(owned);
+              ThrowJava(env, "IREE output shape exceeds the JNI array length limit");
+              result = nullptr;
+              return;
+            }
+            jlongArray shape =
+                env->NewLongArray(static_cast<jsize>(out.shape.size()));
+            if (shape == nullptr) {
+              env->DeleteLocalRef(owned);
+              result = nullptr;
+              return;
+            }
+            if (!out.shape.empty()) {
+              env->SetLongArrayRegion(
+                  shape, 0, static_cast<jsize>(out.shape.size()),
+                  reinterpret_cast<const jlong*>(out.shape.data()));
+            }
 
-      // NewLongArray also takes an int; a shape longer than 2^31 dims is
-      // theoretical, but it is the loop's only other silent truncation.
-      if (measly::iree::exceedsJniArrayLimit(layout.shape.size())) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "IREE output shape exceeds the JNI array length limit");
-        return nullptr;
-      }
-      jlongArray shape = env->NewLongArray(static_cast<jsize>(layout.shape.size()));
-      if (shape == nullptr) {
-        // OOM pending; propagate on return without throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      // SetLongArrayRegion cannot fail once the array exists at the exact
-      // size (it only copies bytes), so no ExceptionCheck is needed here.
-      env->SetLongArrayRegion(shape, 0, static_cast<jsize>(layout.shape.size()),
-                              reinterpret_cast<const jlong*>(layout.shape.data()));
-
-      jobject tensor = env->NewObject(tensor_class, ctor, owned, shape,
-                                      static_cast<jint>(layout.elementType));
-      if (tensor == nullptr) {
-        // OOM pending; propagate on return without throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      // SetObjectArrayElement cannot fail either: result is allocated with
-      // exactly layouts.size() slots and i < layouts.size().
-      env->SetObjectArrayElement(result, static_cast<jsize>(i), tensor);
-      env->DeleteLocalRef(tensor);
-      env->DeleteLocalRef(shape);
-      env->DeleteLocalRef(owned);
-    }
-    runtime->ReleaseOutputs();
+            jobject tensor = env->NewObject(tensor_class, ctor, owned, shape,
+                                            static_cast<jint>(out.elementType));
+            env->DeleteLocalRef(shape);
+            env->DeleteLocalRef(owned);
+            if (tensor == nullptr) {
+              result = nullptr;
+              return;
+            }
+            env->SetObjectArrayElement(result, static_cast<jsize>(i), tensor);
+            env->DeleteLocalRef(tensor);
+          }
+        });
     return result;
   } catch (const std::exception& e) {
-    runtime->ReleaseOutputs();  // idempotent; views released on any throw path
     ThrowJava(env, e.what());
     return nullptr;
   }
