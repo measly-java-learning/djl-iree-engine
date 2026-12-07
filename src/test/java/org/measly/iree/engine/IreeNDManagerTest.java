@@ -1,13 +1,18 @@
 package org.measly.iree.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ai.djl.ndarray.NDArray;
 import ai.djl.ndarray.NDManager;
 import ai.djl.ndarray.types.DataType;
 import ai.djl.ndarray.types.Shape;
 import java.nio.ByteBuffer;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -45,6 +50,57 @@ class IreeNDManagerTest {
             NDArray array =
                     manager.create(ByteBuffer.allocateDirect(16), new Shape(4), DataType.FLOAT32);
             assertEquals(16, array.toByteBuffer().remaining());
+        }
+    }
+
+    @Test
+    void rawDirectBufferReturnsBackingOnlyForFullDirectBuffer() {
+        try (IreeNDManager manager =
+                (IreeNDManager) IreeNDManager.getSystemManager().newSubManager()) {
+            ByteBuffer full = ByteBuffer.allocateDirect(16);
+            IreeNDArray fullArr = manager.wrap(full, new Shape(4), DataType.FLOAT32);
+            assertSame(full, fullArr.rawDirectBuffer());
+
+            ByteBuffer positioned = ByteBuffer.allocateDirect(16);
+            positioned.position(4);
+            IreeNDArray posArr = manager.wrap(positioned, new Shape(3), DataType.FLOAT32);
+            assertNull(posArr.rawDirectBuffer());
+
+            ByteBuffer limited = ByteBuffer.allocateDirect(16);
+            limited.limit(8);
+            IreeNDArray limArr = manager.wrap(limited, new Shape(2), DataType.FLOAT32);
+            assertNull(limArr.rawDirectBuffer());
+
+            IreeNDArray heapArr =
+                    new IreeNDArray(manager, ByteBuffer.allocate(16), new Shape(4), DataType.FLOAT32);
+            assertNull(heapArr.rawDirectBuffer());
+
+            IreeNDArray nullArr = new IreeNDArray(manager, null, new Shape(4), DataType.FLOAT32);
+            assertNull(nullArr.rawDirectBuffer());
+        }
+    }
+
+    @Test
+    void loadOptionsDefaultsAndSystemPropertyFallback() {
+        IreeLoadOptions threeArg = new IreeLoadOptions("module.f", "local-sync", false);
+        assertEquals(IreeLoadOptions.VMFB_LOAD_MODE_FILE, threeArg.vmfbLoadMode());
+        assertFalse(threeArg.useMmap());
+
+        IreeLoadOptions fromNull = IreeLoadOptions.from(null);
+        assertNull(fromNull.entryPoint());
+        assertEquals("local-sync", fromNull.device());
+        assertFalse(fromNull.allowUnsafePaths());
+        assertFalse(fromNull.useMmap());
+
+        System.setProperty("iree.engine.vmfbLoadMode", "mmap");
+        try {
+            IreeLoadOptions propFallback = IreeLoadOptions.from(Map.of());
+            assertTrue(propFallback.useMmap());
+            IreeLoadOptions optionOverrides =
+                    IreeLoadOptions.from(Map.of("vmfbLoadMode", "file"));
+            assertFalse(optionOverrides.useMmap());
+        } finally {
+            System.clearProperty("iree.engine.vmfbLoadMode");
         }
     }
 

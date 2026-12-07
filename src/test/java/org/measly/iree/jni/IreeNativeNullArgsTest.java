@@ -173,6 +173,28 @@ class IreeNativeNullArgsTest {
                 () -> IreeNative.load(addVmfb(), ENTRY_POINT, null, new String[0], new String[0]));
     }
 
+    @Test
+    void loadNullParamElementThrows() throws IOException {
+        assertRuntimeMessage(
+                "parameter scope/path arrays must not contain null",
+                () ->
+                        IreeNative.load(
+                                addVmfb(),
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[] {null},
+                                new String[] {"weights.irpa"}));
+        assertRuntimeMessage(
+                "parameter scope/path arrays must not contain null",
+                () ->
+                        IreeNative.load(
+                                addVmfb(),
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[] {"model"},
+                                new String[] {null}));
+    }
+
     /** All the throws above left the runtime intact: a fresh load + invoke works. */
     @Test
     void stillWorksAfterAllNullCalls() throws IOException {

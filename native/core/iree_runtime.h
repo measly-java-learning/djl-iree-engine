@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 // The C++ facade over the IREE runtime: this is the middle layer in the
@@ -25,6 +26,27 @@ struct InputDesc {
   size_t nbytes;
   std::vector<int64_t> shape;
   int32_t elementType;  // iree_hal_element_type_t
+};
+
+// Zero-alloc borrowed input descriptor for InvokeBorrowed(): both |data| and
+// |shape| are non-owning and must remain valid only for the duration of the
+// call. Keeps the hot path free of per-input std::vector<int64_t> allocations.
+struct InputView {
+  const void* data;
+  size_t nbytes;
+  std::span<const int64_t> shape;
+  int32_t elementType;  // iree_hal_element_type_t
+};
+
+// Non-owning output metadata handed synchronously to the InvokeBorrowed()
+// callback while the runtime's output views are still live. |shape| borrows
+// IREE's buffer-view shape storage directly; callers must copy any metadata
+// they want to retain and materialize bytes via ReadOutput(index, dst) before
+// the callback returns.
+struct OutputView {
+  std::span<const int64_t> shape;
+  int32_t elementType;
+  uint64_t nbytes;
 };
 
 // OWNING output. Unlike ExecuTorch's borrow-view OutputView, this holds its
@@ -95,6 +117,15 @@ class IreeRuntime {
   // kStaged in every mode — a copy still happened.
   enum class StagingMode { kAllocatePerCall = 0, kCachedMapWrite, kCachedTransfer };
 
+  // How LoadFromFile() reads the .vmfb bytecode file into memory.
+  // - kRead (default): reads the file once directly into native memory (no JVM
+  //   heap copy); safe if the file is later overwritten or deleted on disk.
+  // - kMmap: memory-maps the file read-only via iree_io_file_contents_map so
+  //   the OS shares clean weight/constant pages across instances and skips the
+  //   load-time read copy. Callers must not truncate/overwrite the file in
+  //   place while the runtime is open (POSIX SIGBUS hazard).
+  enum class VmfbLoadMode { kRead = 0, kMmap };
+
   // Throws std::runtime_error on failure. The vmfb bytes are COPIED: IREE's
   // append-from-memory with a null allocator does not take ownership, so the
   // data must outlive the session and we own that lifetime ourselves.
@@ -121,6 +152,23 @@ class IreeRuntime {
                                            std::string_view driver,
                                            std::span<const ParameterScope> parameters,
                                            StagingMode staging);
+
+  // Move overload: takes ownership of |vmfb| without copying it again.
+  static std::unique_ptr<IreeRuntime> Load(std::vector<std::byte>&& vmfb,
+                                           std::string_view entryPoint,
+                                           std::string_view driver,
+                                           std::span<const ParameterScope> parameters,
+                                           StagingMode staging);
+
+  // Loads a .vmfb directly from disk via IREE's file_contents API (kRead or
+  // kMmap), eliminating JVM byte[] and intermediate C++ buffer copies.
+  static std::unique_ptr<IreeRuntime> LoadFromFile(
+      std::string_view vmfbPath,
+      std::string_view entryPoint,
+      std::string_view driver = "local-sync",
+      std::span<const ParameterScope> parameters = {},
+      StagingMode staging = StagingMode::kAllocatePerCall,
+      VmfbLoadMode loadMode = VmfbLoadMode::kRead);
 
   // Releases the session, device, and instance (in that order — see the
   // member declaration order in RuntimeState) and the retained vmfb copy.
@@ -157,6 +205,28 @@ class IreeRuntime {
   // Releases the output views retained since the last InvokeViews(). Safe to
   // call even if nothing is pending (a no-op then). Never throws.
   void ReleaseOutputs();
+
+  // Zero-alloc view-based invoke: accepts non-owning InputViews, executes the
+  // cached call synchronously, and passes a borrowed span of OutputViews to
+  // |callback| while output views are still live. Inside |callback|, read each
+  // output's bytes into a caller-owned destination with ReadOutput(index, dst).
+  // All input and output views are released automatically before
+  // InvokeBorrowed() returns (or unwinds on exception), eliminating per-call
+  // OutputLayout allocations and manual ReleaseOutputs() bookkeeping.
+  using OutputCallback = void (*)(std::span<const OutputView> outputs,
+                                  void* user_data);
+  void InvokeBorrowed(std::span<const InputView> inputs,
+                      OutputCallback callback, void* user_data);
+
+  template <typename Fn>
+  void InvokeBorrowed(std::span<const InputView> inputs, Fn&& fn) {
+    InvokeBorrowed(
+        inputs,
+        [](std::span<const OutputView> outputs, void* ctx) {
+          (*static_cast<std::remove_reference_t<Fn>*>(ctx))(outputs);
+        },
+        &fn);
+  }
 
   // Empirical answer to "did the import zero-copy or silently stage?".
   // Deliberately part of the API, not a log line, so tests can assert it.

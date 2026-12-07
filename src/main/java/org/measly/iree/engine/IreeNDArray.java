@@ -48,6 +48,20 @@ public class IreeNDArray extends NDArrayAdapter {
         return data.duplicate().order(ByteOrder.nativeOrder()).rewind();
     }
 
+    /**
+     * Returns the backing direct buffer without allocating a {@link ByteBuffer#duplicate()} view,
+     * or {@code null} if the buffer is not a full-capacity direct buffer. Callers must not mutate
+     * position, limit, mark, or byte order — intended solely for the JNI input-marshalling path,
+     * which reads only the native address and capacity.
+     */
+    ByteBuffer rawDirectBuffer() {
+        ByteBuffer b = data;
+        if (b != null && b.isDirect() && b.position() == 0 && b.limit() == b.capacity()) {
+            return b;
+        }
+        return null;
+    }
+
     @Override
     public SparseFormat getSparseFormat() {
         return SparseFormat.DENSE;

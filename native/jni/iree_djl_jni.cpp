@@ -16,6 +16,7 @@
 // (UnsatisfiedLinkError), not at compile time.
 #include <jni.h>
 
+#include <array>
 #include <memory>
 #include <new>
 #include <span>
@@ -29,8 +30,9 @@
 using measly::iree::AlignedAlloc;
 using measly::iree::AlignedFree;
 using measly::iree::AlignedLiveCount;
-using measly::iree::InputDesc;
+using measly::iree::InputView;
 using measly::iree::IreeRuntime;
+using measly::iree::OutputView;
 using measly::iree::ParameterScope;
 
 // jlong is a JNI-spec-guaranteed 64-bit signed integer, not literally int64_t
@@ -41,7 +43,34 @@ static_assert(sizeof(jlong) == sizeof(int64_t), "jlong/int64_t size mismatch");
 
 namespace {
 
+// Stack small-buffer thresholds for per-call JNI marshalling: cover almost all
+// real models without heap allocation, with automatic std::vector fallback.
+constexpr size_t kStackInputs = 64;
+constexpr size_t kStackDims = 256;
+
 jclass g_runtime_exception = nullptr;
+jclass g_tensor_class = nullptr;
+jmethodID g_tensor_ctor = nullptr;
+jclass g_byte_buffer_class = nullptr;
+jmethodID g_allocate_direct = nullptr;
+
+// Helper to cache a global jclass reference in JNI_OnLoad. Returns nullptr on
+// failure (leaving any pending JVM exception intact).
+jclass CacheGlobalClass(JNIEnv* env, const char* name) {
+  jclass local = env->FindClass(name);
+  if (local == nullptr) return nullptr;
+  jclass global = static_cast<jclass>(env->NewGlobalRef(local));
+  env->DeleteLocalRef(local);
+  return global;
+}
+
+void ClearGlobalRefs(JNIEnv* env) {
+  if (g_byte_buffer_class != nullptr) env->DeleteGlobalRef(g_byte_buffer_class);
+  if (g_tensor_class != nullptr) env->DeleteGlobalRef(g_tensor_class);
+  if (g_runtime_exception != nullptr) env->DeleteGlobalRef(g_runtime_exception);
+  g_byte_buffer_class = g_tensor_class = g_runtime_exception = nullptr;
+  g_tensor_ctor = g_allocate_direct = nullptr;
+}
 
 IreeRuntime* AsRuntime(jlong handle) {
   return reinterpret_cast<IreeRuntime*>(static_cast<intptr_t>(handle));
@@ -90,38 +119,96 @@ std::vector<std::string> ToStringVector(JNIEnv* env, jobjectArray array) {
   return out;
 }
 
+bool CopyJString(JNIEnv* env, jstring str, const char* null_msg,
+                 std::string* out) {
+  if (str == nullptr) {
+    ThrowJava(env, null_msg);
+    return false;
+  }
+  const char* utf = env->GetStringUTFChars(str, nullptr);
+  if (utf == nullptr) return false;  // OOM pending
+  out->assign(utf);
+  env->ReleaseStringUTFChars(str, utf);
+  return true;
+}
+
+// Validates and marshals the arguments shared by load() and loadFile():
+// entryPoint, device, and parallel paramScopes/paramPaths arrays. Returns false
+// after raising a Java exception on any precondition violation or OOM.
+bool ReadLoadCommonArgs(JNIEnv* env, jstring entryPoint, jstring device,
+                        jobjectArray paramScopes, jobjectArray paramPaths,
+                        std::string* out_entry, std::string* out_driver,
+                        std::vector<ParameterScope>* out_params) {
+  if (!CopyJString(env, entryPoint, "entryPoint was null", out_entry)) {
+    return false;
+  }
+  if (!CopyJString(env, device, "device was null", out_driver)) {
+    return false;
+  }
+  if (paramScopes == nullptr || paramPaths == nullptr) {
+    ThrowJava(env, "paramScopes and paramPaths must not be null");
+    return false;
+  }
+  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
+    ThrowJava(env, "paramScopes and paramPaths must have the same length");
+    return false;
+  }
+  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
+  if (env->ExceptionCheck()) return false;
+  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
+  if (env->ExceptionCheck()) return false;
+
+  out_params->reserve(scope_strings.size());
+  for (size_t i = 0; i < scope_strings.size(); ++i) {
+    out_params->push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  }
+  return true;
+}
+
 }  // namespace
 
 // Called once when System.loadLibrary loads this library, before any
-// IreeNative method can run. Caches the RuntimeException class as a global
-// reference so ThrowJava() need not FindClass on every failure: FindClass
-// resolves relative to the caller's classloader, which is not reliably
-// reachable from deep in an arbitrary JNI callstack, so doing it once here --
-// in the classloader context JNI_OnLoad itself runs in -- is the only fully
-// reliable place. Returning JNI_ERR aborts the load.
+// IreeNative method can run. Caches frequently used classes (as global refs)
+// and method IDs so hot-path invoke() and ThrowJava() avoid per-call FindClass
+// / GetMethodID lookups: FindClass resolves relative to the caller's
+// classloader, which is not reliably reachable from deep in an arbitrary JNI
+// callstack, so doing it once here -- in the classloader context JNI_OnLoad
+// itself runs in -- is both faster and more reliable. Returning JNI_ERR aborts
+// the load and cleans up any partial global refs.
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   JNIEnv* env = nullptr;
   if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) {
     return JNI_ERR;
   }
-  jclass local = env->FindClass("java/lang/RuntimeException");
-  if (local == nullptr) return JNI_ERR;
-  g_runtime_exception = static_cast<jclass>(env->NewGlobalRef(local));
-  env->DeleteLocalRef(local);
+  g_runtime_exception = CacheGlobalClass(env, "java/lang/RuntimeException");
+  g_tensor_class = CacheGlobalClass(env, "org/measly/iree/jni/IreeTensor");
+  g_byte_buffer_class = CacheGlobalClass(env, "java/nio/ByteBuffer");
+  if (g_runtime_exception == nullptr || g_tensor_class == nullptr ||
+      g_byte_buffer_class == nullptr) {
+    goto fail;
+  }
+  g_tensor_ctor =
+      env->GetMethodID(g_tensor_class, "<init>", "(Ljava/nio/ByteBuffer;[JI)V");
+  g_allocate_direct = env->GetStaticMethodID(
+      g_byte_buffer_class, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
+  if (g_tensor_ctor == nullptr || g_allocate_direct == nullptr) {
+    goto fail;
+  }
   return JNI_VERSION_1_8;
+
+fail:
+  ClearGlobalRefs(env);
+  return JNI_ERR;
 }
 
 // Called at most once, only if the classloader that loaded this library is
 // itself ever unloaded (uncommon for the loader that owns a native library in
-// practice). Releases the cached global reference; nothing else in this file
+// practice). Releases the cached global references; nothing else in this file
 // holds process-lifetime native state that needs symmetric teardown here.
 extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
   JNIEnv* env = nullptr;
   if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) return;
-  if (g_runtime_exception != nullptr) {
-    env->DeleteGlobalRef(g_runtime_exception);
-    g_runtime_exception = nullptr;
-  }
+  ClearGlobalRefs(env);
 }
 
 // Preconditions (see IreeNative.load's javadoc): vmfb, entryPoint, and device
@@ -169,59 +256,60 @@ Java_org_measly_iree_jni_IreeNative_load(JNIEnv* env, jclass,
   env->GetByteArrayRegion(vmfb, 0, length,
                           reinterpret_cast<jbyte*>(bytes.data()));
 
-  if (entryPoint == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  const char* entry = env->GetStringUTFChars(entryPoint, nullptr);
-  if (entry == nullptr) {
-    ThrowJava(env, "entryPoint was null");
-    return 0;
-  }
-  std::string entry_copy(entry);
-  env->ReleaseStringUTFChars(entryPoint, entry);
-
-  if (device == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  const char* drv = env->GetStringUTFChars(device, nullptr);
-  if (drv == nullptr) {
-    ThrowJava(env, "device was null");
-    return 0;
-  }
-  std::string driver_copy(drv);
-  env->ReleaseStringUTFChars(device, drv);
-
-  if (paramScopes == nullptr || paramPaths == nullptr) {
-    ThrowJava(env, "paramScopes and paramPaths must not be null");
-    return 0;
-  }
-  if (env->GetArrayLength(paramScopes) != env->GetArrayLength(paramPaths)) {
-    ThrowJava(env, "paramScopes and paramPaths must have the same length");
-    return 0;
-  }
-  std::vector<std::string> scope_strings = ToStringVector(env, paramScopes);
-  if (env->ExceptionCheck()) return 0;
-  std::vector<std::string> path_strings = ToStringVector(env, paramPaths);
-  if (env->ExceptionCheck()) return 0;
-
+  std::string entry_copy;
+  std::string driver_copy;
   std::vector<ParameterScope> parameters;
-  parameters.reserve(scope_strings.size());
-  for (size_t i = 0; i < scope_strings.size(); ++i) {
-    parameters.push_back(ParameterScope{scope_strings[i], path_strings[i]});
+  if (!ReadLoadCommonArgs(env, entryPoint, device, paramScopes, paramPaths,
+                          &entry_copy, &driver_copy, &parameters)) {
+    return 0;
   }
 
   try {
     // Staging default: kCachedMapWrite — the fastest cached-staging mode
-    // measured in docs/2026-08-04-staging-and-output-findings.md. The staged
-    // fallback reuses a grow-only per-slot staging buffer instead of
-    // allocating a fresh HAL buffer per call, recovering ~85% of the
-    // staged-vs-wrapped delta at >= 4 MB. ImportOutcome means the same thing
-    // in every mode (kStaged means "copied"). The other Load overloads select
-    // kAllocatePerCall for the native tests/harness.
-    auto runtime = IreeRuntime::Load(bytes, entry_copy, driver_copy, parameters,
+    // measured in docs/2026-08-04-staging-and-output-findings.md. Move `bytes`
+    // into Load() so the vmfb buffer is not copied a second time in C++.
+    auto runtime = IreeRuntime::Load(std::move(bytes), entry_copy, driver_copy,
+                                     parameters,
                                      IreeRuntime::StagingMode::kCachedMapWrite);
+    return static_cast<jlong>(reinterpret_cast<intptr_t>(runtime.release()));
+  } catch (const std::exception& e) {
+    ThrowJava(env, e.what());
+    return 0;
+  }
+}
+
+// Loads a .vmfb directly from a filesystem path via IREE's file_contents API,
+// avoiding JVM byte[] allocation and intermediate copies. When |mmap| is true,
+// maps the file read-only so the OS shares clean constant/weight pages across
+// instances; when false (the default), reads the file once into native memory
+// so later in-place file replacement cannot SIGBUS a live session.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_measly_iree_jni_IreeNative_loadFile(JNIEnv* env, jclass,
+                                             jstring vmfbPath,
+                                             jstring entryPoint,
+                                             jstring device,
+                                             jobjectArray paramScopes,
+                                             jobjectArray paramPaths,
+                                             jboolean mmap) {
+  std::string path_copy;
+  if (!CopyJString(env, vmfbPath, "vmfbPath was null", &path_copy)) {
+    return 0;
+  }
+
+  std::string entry_copy;
+  std::string driver_copy;
+  std::vector<ParameterScope> parameters;
+  if (!ReadLoadCommonArgs(env, entryPoint, device, paramScopes, paramPaths,
+                          &entry_copy, &driver_copy, &parameters)) {
+    return 0;
+  }
+
+  try {
+    const auto load_mode = mmap == JNI_TRUE ? IreeRuntime::VmfbLoadMode::kMmap
+                                            : IreeRuntime::VmfbLoadMode::kRead;
+    auto runtime = IreeRuntime::LoadFromFile(
+        path_copy, entry_copy, driver_copy, parameters,
+        IreeRuntime::StagingMode::kCachedMapWrite, load_mode);
     return static_cast<jlong>(reinterpret_cast<intptr_t>(runtime.release()));
   } catch (const std::exception& e) {
     ThrowJava(env, e.what());
@@ -336,14 +424,44 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     ThrowJava(env, "inputs, shapes, and elementTypes must have the same length");
     return nullptr;
   }
-  std::vector<InputDesc> inputs(static_cast<size_t>(count));
-  std::vector<std::vector<int64_t>> shapes(static_cast<size_t>(count));
+  const size_t n_inputs = static_cast<size_t>(count);
 
-  jint* types = env->GetIntArrayElements(inputTypes, nullptr);
-  if (types == nullptr) {
-    ThrowJava(env, "failed to acquire input element types (out of memory?)");
-    return nullptr;
+  // Zero-alloc stack small-buffers for inputs, element types, and flattened
+  // shapes; fall back to heap std::vector only for unusually wide models.
+  std::array<InputView, kStackInputs> stack_inputs;
+  std::vector<InputView> heap_inputs;
+  InputView* inputs = stack_inputs.data();
+
+  std::array<jint, kStackInputs> stack_types;
+  std::vector<jint> heap_types;
+  jint* types = stack_types.data();
+
+  std::array<size_t, kStackInputs> stack_offsets;
+  std::vector<size_t> heap_offsets;
+  size_t* shape_offsets = stack_offsets.data();
+
+  std::array<size_t, kStackInputs> stack_ranks;
+  std::vector<size_t> heap_ranks;
+  size_t* shape_ranks = stack_ranks.data();
+
+  if (n_inputs > kStackInputs) {
+    heap_inputs.resize(n_inputs);
+    inputs = heap_inputs.data();
+    heap_types.resize(n_inputs);
+    types = heap_types.data();
+    heap_offsets.resize(n_inputs);
+    shape_offsets = heap_offsets.data();
+    heap_ranks.resize(n_inputs);
+    shape_ranks = heap_ranks.data();
   }
+  if (count > 0) {
+    env->GetIntArrayRegion(inputTypes, 0, count, types);
+  }
+
+  std::array<int64_t, kStackDims> stack_dims;
+  std::vector<int64_t> heap_dims;
+  bool using_heap_dims = false;
+  size_t total_dims = 0;
 
   for (jsize i = 0; i < count; ++i) {
     jobject buffer = env->GetObjectArrayElement(inputBuffers, i);
@@ -351,8 +469,10 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     // into the existing non-direct-buffer rejection.
     void* address = buffer == nullptr ? nullptr : env->GetDirectBufferAddress(buffer);
     const jlong capacity = buffer == nullptr ? 0 : env->GetDirectBufferCapacity(buffer);
+    if (buffer != nullptr) {
+      env->DeleteLocalRef(buffer);
+    }
     if (buffer == nullptr || address == nullptr || capacity < 0) {
-      env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
       ThrowJava(env, "input must be a direct ByteBuffer");
       return nullptr;
     }
@@ -360,134 +480,116 @@ Java_org_measly_iree_jni_IreeNative_invoke(JNIEnv* env, jclass, jlong handle,
     jlongArray shapeArray =
         static_cast<jlongArray>(env->GetObjectArrayElement(inputShapes, i));
     if (shapeArray == nullptr) {
-      env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
       ThrowJava(env, "input shape is null");
       return nullptr;
     }
     const jsize rank = env->GetArrayLength(shapeArray);
-    shapes[i].resize(static_cast<size_t>(rank));
-    env->GetLongArrayRegion(shapeArray, 0, rank,
-                            reinterpret_cast<jlong*>(shapes[i].data()));
+    const size_t rank_sz = static_cast<size_t>(rank);
+    const size_t idx = static_cast<size_t>(i);
+    shape_offsets[idx] = total_dims;
+    shape_ranks[idx] = rank_sz;
 
-    inputs[i].data = address;
-    inputs[i].nbytes = static_cast<size_t>(capacity);
-    inputs[i].shape = shapes[i];
-    inputs[i].elementType = static_cast<int32_t>(types[i]);
-  }
-  env->ReleaseIntArrayElements(inputTypes, types, JNI_ABORT);
+    if (rank > 0) {
+      int64_t* dst_dims = nullptr;
+      if (!using_heap_dims && total_dims + rank_sz <= kStackDims) {
+        dst_dims = stack_dims.data() + total_dims;
+      } else {
+        if (!using_heap_dims) {
+          heap_dims.assign(stack_dims.begin(), stack_dims.begin() + total_dims);
+          using_heap_dims = true;
+        }
+        heap_dims.resize(total_dims + rank_sz);
+        dst_dims = heap_dims.data() + total_dims;
+      }
+      env->GetLongArrayRegion(shapeArray, 0, rank,
+                              reinterpret_cast<jlong*>(dst_dims));
+      total_dims += rank_sz;
+    }
+    env->DeleteLocalRef(shapeArray);
 
-  // The four output-side lookups are hoisted ABOVE InvokeViews() on purpose:
-  // none of them depend on the invocation, and once InvokeViews() succeeds the
-  // runtime holds output views that only ReleaseOutputs() frees. Looking them
-  // up here means a failure (a pending exception -- OutOfMemoryError during
-  // class loading, or NoSuchMethodError against a mismatched IreeTensor) is
-  // just an early return with no views live, instead of four more paths that
-  // have to remember to release. All four are also loop-invariant, so this is
-  // where they belong anyway: one lookup each, no per-iteration local-ref
-  // accumulation in the output loop below.
-  jclass tensor_class = env->FindClass("org/measly/iree/jni/IreeTensor");
-  if (tensor_class == nullptr) return nullptr;
-  jmethodID ctor = env->GetMethodID(tensor_class, "<init>",
-                                    "(Ljava/nio/ByteBuffer;[JI)V");
-  if (ctor == nullptr) return nullptr;
-  jclass bb = env->FindClass("java/nio/ByteBuffer");
-  if (bb == nullptr) return nullptr;
-  jmethodID allocate = env->GetStaticMethodID(bb, "allocateDirect",
-                                              "(I)Ljava/nio/ByteBuffer;");
-  if (allocate == nullptr) return nullptr;
-
-  std::vector<measly::iree::OutputLayout> layouts;
-  try {
-    layouts = runtime->InvokeViews(inputs);
-  } catch (const std::exception& e) {
-    ThrowJava(env, e.what());
-    return nullptr;
+    inputs[idx].data = address;
+    inputs[idx].nbytes = static_cast<size_t>(capacity);
+    inputs[idx].elementType = static_cast<int32_t>(types[idx]);
   }
 
-  // From here to the end of the function the output views are live. Every
-  // return below releases them: tensor_class, ctor, bb and allocate are
-  // already in hand (see the hoist above), so nothing between here and
-  // ReleaseOutputs() can bail out without going through a release site.
+  // Bind shape spans AFTER the loop so any heap_dims growth cannot invalidate
+  // an earlier span.
+  const int64_t* dims_base = using_heap_dims ? heap_dims.data() : stack_dims.data();
+  for (size_t i = 0; i < n_inputs; ++i) {
+    inputs[i].shape = std::span<const int64_t>(
+        shape_ranks[i] == 0 ? nullptr : dims_base + shape_offsets[i],
+        shape_ranks[i]);
+  }
+
+  // JNI_OnLoad populates all four cached handles before any native method in
+  // IreeNative can run (returning JNI_ERR on failure aborts library loading).
+  jclass tensor_class = g_tensor_class;
+  jmethodID ctor = g_tensor_ctor;
+  jclass bb = g_byte_buffer_class;
+  jmethodID allocate = g_allocate_direct;
+
+  // InvokeBorrowed keeps the output buffer views alive strictly across the
+  // synchronous callback and releases every input/output view automatically on
+  // return or unwind — no OutputLayout heap allocations and no manual
+  // ReleaseOutputs() sites to keep in sync.
+  jobjectArray result = nullptr;
   try {
-    jobjectArray result =
-        env->NewObjectArray(static_cast<jsize>(layouts.size()), tensor_class, nullptr);
-    if (result == nullptr) {
-      // OOM pending; it propagates on its own once we return. Release the
-      // output views so the runtime is not left holding mapped buffers.
-      runtime->ReleaseOutputs();
-      return nullptr;
-    }
+    runtime->InvokeBorrowed(
+        std::span<const InputView>(inputs, n_inputs),
+        [&](std::span<const OutputView> outputs) {
+          jobjectArray local_result = env->NewObjectArray(
+              static_cast<jsize>(outputs.size()), tensor_class, nullptr);
+          if (local_result == nullptr) return;
 
-    for (size_t i = 0; i < layouts.size(); ++i) {
-      const auto& layout = layouts[i];
-      // allocateDirect takes an int: an output at or above 2 GiB would be
-      // silently truncated (jint) and then map_read into a short buffer —
-      // a heap write overflow. Reject it instead.
-      if (measly::iree::exceedsJniArrayLimit(layout.nbytes)) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "IREE output exceeds the 2GB JNI direct-buffer limit");
-        return nullptr;
-      }
-      // Direct buffer the JVM owns; the facade map_reads straight into it, so
-      // this is the output path's ONLY copy — no intermediate owning vector,
-      // no second JNI memcpy. Nothing IREE-side outlives
-      // ReleaseOutputs() below; execution is synchronous, so the map_read
-      // completes before the views are released.
-      jobject owned = env->CallStaticObjectMethod(
-          bb, allocate, static_cast<jint>(layout.nbytes));
-      if (owned == nullptr || env->ExceptionCheck()) {
-        // allocateDirect failed (e.g. OutOfMemoryError). A pending exception
-        // will propagate to Java on its own once we return; calling
-        // GetDirectBufferAddress/map_read on a null result with an exception
-        // pending is undefined behavior, so bail out cleanly without also
-        // throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      void* dst = env->GetDirectBufferAddress(owned);
-      if (dst == nullptr) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "output direct buffer has no address");
-        return nullptr;
-      }
-      runtime->ReadOutput(i, dst);
+          for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto& out = outputs[i];
+            // allocateDirect takes an int: reject outputs >= 2 GiB before cast.
+            if (measly::iree::exceedsJniArrayLimit(out.nbytes)) {
+              ThrowJava(env, "IREE output exceeds the 2GB JNI direct-buffer limit");
+              return;
+            }
+            // Direct buffer the JVM owns; the facade map_reads straight into
+            // it, so this is the output path's ONLY copy.
+            jobject owned = env->CallStaticObjectMethod(
+                bb, allocate, static_cast<jint>(out.nbytes));
+            if (owned == nullptr || env->ExceptionCheck()) return;
+            void* dst = env->GetDirectBufferAddress(owned);
+            if (dst == nullptr) {
+              env->DeleteLocalRef(owned);
+              ThrowJava(env, "output direct buffer has no address");
+              return;
+            }
+            runtime->ReadOutput(i, dst);
 
-      // NewLongArray also takes an int; a shape longer than 2^31 dims is
-      // theoretical, but it is the loop's only other silent truncation.
-      if (measly::iree::exceedsJniArrayLimit(layout.shape.size())) {
-        runtime->ReleaseOutputs();
-        ThrowJava(env, "IREE output shape exceeds the JNI array length limit");
-        return nullptr;
-      }
-      jlongArray shape = env->NewLongArray(static_cast<jsize>(layout.shape.size()));
-      if (shape == nullptr) {
-        // OOM pending; propagate on return without throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      // SetLongArrayRegion cannot fail once the array exists at the exact
-      // size (it only copies bytes), so no ExceptionCheck is needed here.
-      env->SetLongArrayRegion(shape, 0, static_cast<jsize>(layout.shape.size()),
-                              reinterpret_cast<const jlong*>(layout.shape.data()));
+            if (measly::iree::exceedsJniArrayLimit(out.shape.size())) {
+              env->DeleteLocalRef(owned);
+              ThrowJava(env, "IREE output shape exceeds the JNI array length limit");
+              return;
+            }
+            jlongArray shape =
+                env->NewLongArray(static_cast<jsize>(out.shape.size()));
+            if (shape == nullptr) {
+              env->DeleteLocalRef(owned);
+              return;
+            }
+            if (!out.shape.empty()) {
+              env->SetLongArrayRegion(
+                  shape, 0, static_cast<jsize>(out.shape.size()),
+                  reinterpret_cast<const jlong*>(out.shape.data()));
+            }
 
-      jobject tensor = env->NewObject(tensor_class, ctor, owned, shape,
-                                      static_cast<jint>(layout.elementType));
-      if (tensor == nullptr) {
-        // OOM pending; propagate on return without throwing over it.
-        runtime->ReleaseOutputs();
-        return nullptr;
-      }
-      // SetObjectArrayElement cannot fail either: result is allocated with
-      // exactly layouts.size() slots and i < layouts.size().
-      env->SetObjectArrayElement(result, static_cast<jsize>(i), tensor);
-      env->DeleteLocalRef(tensor);
-      env->DeleteLocalRef(shape);
-      env->DeleteLocalRef(owned);
-    }
-    runtime->ReleaseOutputs();
+            jobject tensor = env->NewObject(tensor_class, ctor, owned, shape,
+                                            static_cast<jint>(out.elementType));
+            env->DeleteLocalRef(shape);
+            env->DeleteLocalRef(owned);
+            if (tensor == nullptr) return;
+            env->SetObjectArrayElement(local_result, static_cast<jsize>(i), tensor);
+            env->DeleteLocalRef(tensor);
+          }
+          result = local_result;
+        });
     return result;
   } catch (const std::exception& e) {
-    runtime->ReleaseOutputs();  // idempotent; views released on any throw path
     ThrowJava(env, e.what());
     return nullptr;
   }
@@ -522,12 +624,20 @@ Java_org_measly_iree_jni_IreeNative_lastImportOutcomes(JNIEnv* env, jclass,
     // fail once the array exists at the exact size.
     return nullptr;
   }
-  std::vector<jint> values(outcomes.size());
+  std::array<jint, kStackInputs> stack_values;
+  std::vector<jint> heap_values;
+  jint* values = stack_values.data();
+  if (outcomes.size() > kStackInputs) {
+    heap_values.resize(outcomes.size());
+    values = heap_values.data();
+  }
   for (size_t i = 0; i < outcomes.size(); ++i) {
     values[i] = outcomes[i] == IreeRuntime::ImportOutcome::kWrapped ? 1 : 0;
   }
-  env->SetIntArrayRegion(result, 0, static_cast<jsize>(values.size()),
-                         values.data());
+  if (!outcomes.empty()) {
+    env->SetIntArrayRegion(result, 0, static_cast<jsize>(outcomes.size()),
+                           values);
+  }
   return result;
 }
 

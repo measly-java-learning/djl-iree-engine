@@ -236,6 +236,10 @@ target_link_libraries(link_smoke_test PRIVATE iree-runtime-dist::runtime)
 
 # RAII facade over the IREE C API (Task 3)
 add_library(iree_djl_core STATIC core/iree_runtime.cpp)
+set_target_properties(iree_djl_core PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(iree_djl_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/jni")
 target_link_libraries(iree_djl_core PUBLIC iree-runtime-dist::runtime)
 target_compile_definitions(iree_djl_core
@@ -334,11 +338,30 @@ target_link_libraries(iree_copy_bench PRIVATE iree_djl_core)
 if(NOT IREE_DJL_SANITIZE AND NOT IREE_DJL_TSAN)
   find_package(JNI REQUIRED)
   add_library(iree_djl SHARED jni/iree_djl_jni.cpp)
+  set_target_properties(iree_djl PROPERTIES
+      C_VISIBILITY_PRESET hidden
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
   target_include_directories(iree_djl PRIVATE ${JNI_INCLUDE_DIRS})
   target_link_libraries(iree_djl PRIVATE iree_djl_core)
-  # Hide IREE's symbols so they cannot collide with anything else in the JVM.
-  if(NOT WIN32)
-    target_link_options(iree_djl PRIVATE -Wl,--exclude-libs,ALL)
+  # Hide IREE's and our own non-JNI symbols so they cannot collide with
+  # anything else in the JVM (e.g. another native DJL engine) and avoid PLT
+  # interposition overhead. JNIEXPORT preserves default visibility for JNI
+  # entry points; the version script enforces the exact export allowlist and
+  # the post-link guard fails the build if anything leaks.
+  if(NOT WIN32 AND NOT APPLE)
+    set(_iree_version_script "${CMAKE_CURRENT_LIST_DIR}/cmake/iree_djl.map")
+    target_link_options(iree_djl PRIVATE
+        -Wl,--exclude-libs,ALL
+        "-Wl,--version-script=${_iree_version_script}")
+    set_target_properties(iree_djl PROPERTIES LINK_DEPENDS "${_iree_version_script}")
+  endif()
+  if(NOT WIN32 AND NOT IREE_DJL_COVERAGE)
+    add_custom_command(TARGET iree_djl POST_BUILD
+        COMMAND "${CMAKE_COMMAND}"
+                "-DLIB=$<TARGET_FILE:iree_djl>"
+                -P "${CMAKE_CURRENT_LIST_DIR}/cmake/assert_exports_clean.cmake"
+        COMMENT "Verifying libiree_djl dynamic symbol exports are JNI-only")
   endif()
   # Statically link the UBSan runtime so the JVM needs no preload. Without this the .so
   # carries an undefined dependency on libubsan.so and System.load fails.

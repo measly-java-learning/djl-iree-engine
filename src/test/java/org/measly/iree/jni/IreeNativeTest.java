@@ -81,6 +81,125 @@ class IreeNativeTest {
         }
     }
 
+    @Test
+    void loadFileSupportsReadAndMmap() throws Exception {
+        String path = modelResource("add.vmfb").toString();
+        for (boolean mmap : new boolean[] {false, true}) {
+            long handle =
+                    IreeNative.loadFile(
+                            path, ENTRY_POINT, "local-sync", new String[0], new String[0], mmap);
+            assertTrue(handle != 0L);
+            try {
+                assertArrayEquals(ADD_SUM, invokeAdd(handle), 1e-6f);
+            } finally {
+                IreeNative.close(handle);
+            }
+        }
+    }
+
+    @Test
+    void loadFileRejectsNullPath() {
+        assertThrows(
+                RuntimeException.class,
+                () ->
+                        IreeNative.loadFile(
+                                null,
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[0],
+                                new String[0],
+                                false));
+    }
+
+    @Test
+    void loadFileRejectsNonexistentPathAndMismatchedParams() throws Exception {
+        assertThrows(
+                RuntimeException.class,
+                () ->
+                        IreeNative.loadFile(
+                                "/nonexistent/djl-iree-engine/missing.vmfb",
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[0],
+                                new String[0],
+                                false));
+        String addPath = modelResource("add.vmfb").toString();
+        assertThrows(
+                RuntimeException.class,
+                () ->
+                        IreeNative.loadFile(
+                                addPath,
+                                ENTRY_POINT,
+                                "local-sync",
+                                new String[] {"model"},
+                                new String[0],
+                                false));
+    }
+
+    @Test
+    void loadFileSupportsParameterArchiveInReadAndMmapModes() throws Exception {
+        String vmfbPath = modelResource("scale.vmfb").toString();
+        String irpaPath = modelResource("scale_weights.irpa").toString();
+        for (boolean mmap : new boolean[] {false, true}) {
+            long handle =
+                    IreeNative.loadFile(
+                            vmfbPath,
+                            "module.scale",
+                            "local-sync",
+                            new String[] {"model"},
+                            new String[] {irpaPath},
+                            mmap);
+            assertTrue(handle != 0L);
+            try {
+                IreeTensor[] outputs =
+                        IreeNative.invoke(
+                                handle,
+                                new ByteBuffer[] {directFloats(1f, 2f, 3f, 4f)},
+                                new long[][] {{4L}},
+                                new int[] {F32});
+                assertEquals(1, outputs.length);
+                FloatBuffer result =
+                        outputs[0].getData().order(ByteOrder.nativeOrder()).asFloatBuffer();
+                assertEquals(2f, result.get(0));
+                assertEquals(8f, result.get(3));
+            } finally {
+                IreeNative.close(handle);
+            }
+        }
+    }
+
+    /**
+     * Exercises the JNI heap fallback paths when input count exceeds kStackInputs (64) and total
+     * shape dimensions exceed kStackDims (256). IREE rejects the arity mismatch after marshalling
+     * completes cleanly, and the handle remains usable afterward.
+     */
+    @Test
+    void invokeSpillsToHeapForWideInputAndShapeCounts() throws IOException {
+        long handle = IreeNative.load(addVmfb(), ENTRY_POINT, "local-sync");
+        try {
+            int n = 70;
+            ByteBuffer[] bufs = new ByteBuffer[n];
+            long[][] shapes = new long[n][];
+            int[] types = new int[n];
+            for (int i = 0; i < n; i++) {
+                bufs[i] = directFloats(1f, 2f, 3f, 4f);
+                // 5 dims * 70 inputs = 350 > kStackDims (256), product = 4 elements (16 bytes).
+                shapes[i] = new long[] {1L, 1L, 1L, 1L, 4L};
+                types[i] = F32;
+            }
+            assertThrows(
+                    RuntimeException.class,
+                    () -> IreeNative.invoke(handle, bufs, shapes, types));
+            // lastImportOutcomes now has 70 entries (> kStackInputs = 64).
+            int[] outcomes = IreeNative.lastImportOutcomes(handle);
+            assertEquals(n, outcomes.length);
+            // Handle stays healthy after the arity rejection.
+            assertArrayEquals(ADD_SUM, invokeAdd(handle), 1e-6f);
+        } finally {
+            IreeNative.close(handle);
+        }
+    }
+
     /**
      * The answer this project exists to produce: does a Java direct ByteBuffer
      * meet IREE's import preconditions, or does it silently stage a copy? The
