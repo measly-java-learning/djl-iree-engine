@@ -77,7 +77,7 @@ jobs:
         # https://github.com/gradle/actions
         # This has enhanced caching 
         - name: Setup Gradle
-          uses: gradle/actions/setup-gradle@v6.4.1
+          uses: gradle/actions/setup-gradle@v6.5.0
         - name: Build and test the Java package
           run: |
               ./gradlew build
@@ -156,7 +156,7 @@ jobs:
         run: bash tools/fetch-iree-metadata.sh
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6.4.1
+        uses: gradle/actions/setup-gradle@v6.5.0
 
       # Pinned: the report format is gcovr's, so a floating version could change what
       # Codecov sees with no change here.
@@ -174,7 +174,7 @@ jobs:
       # and the uploader does not run its own gcov pass -- with the runner's default gcov,
       # which is the wrong major version for these .gcda files.
       - name: Upload Java coverage
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: build/reports/jacoco/test/jacocoTestReport.xml
@@ -184,7 +184,7 @@ jobs:
           fail_ci_if_error: true
 
       - name: Upload C++ coverage
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: native/coverage/coverage.xml

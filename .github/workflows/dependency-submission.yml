@@ -21,4 +21,4 @@ jobs:
     - name: Fetch iree-runtime-dist metadata
       run: bash tools/fetch-iree-metadata.sh
     - name: Generate and submit dependency graph
-      uses: gradle/actions/dependency-submission@v6.4.1
+      uses: gradle/actions/dependency-submission@v6.5.0
